@@ -633,7 +633,7 @@
   // Barrier % 0 or more. The server (saveAdd / validateHeader_) applies the same rules.
   var ADD_STEPS = [["note", "Note"], ["underlyings", "Underlyings"], ["coupon", "Coupon"],
     ["er", "ER"], ["investments", "Investments"], ["review", "Review"]];
-  var ADD_BUILT = { note: true, underlyings: true, coupon: true, er: true }; // steps built so far; the rest show a placeholder
+  var ADD_BUILT = { note: true, underlyings: true, coupon: true, er: true, investments: true }; // steps built so far; the rest show a placeholder
   var CURRENCIES = ["USD", "EUR", "GBP", "CHF", "AED"];
   var add = null; // state while adding, otherwise null
 
@@ -657,7 +657,7 @@
     var f = add.f;
     return !!(f.isin.value.trim() || f.term.value.trim() || f.rbar.value.trim() || f.currency.value !== "USD" ||
       ["ifd", "issue", "ffd", "red"].some(function (k) { return f[k].getValue(); }) ||
-      (add.u && add.u.rows.some(function (r) { return !underlyingBlank(r); })) || couponDirty() || erDirty());
+      (add.u && add.u.rows.some(function (r) { return !underlyingBlank(r); })) || couponDirty() || erDirty() || ivDirty());
   }
 
   function addField(grid, label, input, hint) {
@@ -740,6 +740,7 @@
         add.touched[p[1]] = true;
         // A date change can fix or break the order of the others, so recheck every touched date.
         refreshNoteErrors();
+        if (p[1] === "ffd" && add.iv) { syncIvMax(); refreshIvErrors(); }
         renderStepBar();
       });
     });
@@ -812,6 +813,7 @@
     if (key === "underlyings") return underlyingErrorList();
     if (key === "coupon") return couponErrorList();
     if (key === "er") return erErrorList();
+    if (key === "investments") return ivErrorList();
     return [];
   }
   function refreshStepErrors(key) {
@@ -819,6 +821,7 @@
     else if (key === "underlyings") refreshUnderlyingErrors();
     else if (key === "coupon") refreshCouponErrors();
     else if (key === "er") refreshErErrors();
+    else if (key === "investments") refreshIvErrors();
   }
   function stepStatus(key) {
     if (!ADD_BUILT[key]) return "";
@@ -880,9 +883,11 @@
     ADD_STEPS.forEach(function (s, n) { add.panes[s[0]].hidden = n !== i; });
     if (ADD_STEPS[i][0] === "coupon") refreshCouponErrors();
     if (ADD_STEPS[i][0] === "er") refreshErErrors();
+    if (ADD_STEPS[i][0] === "investments") { syncIvMax(); refreshIvStatus(); refreshIvErrors(); }
     renderStepBar();
     var first = ADD_STEPS[i][0] === "underlyings" && add.u.rows.length === 1 && underlyingBlank(add.u.rows[0]);
-    if (first) add.u.rows[0].company.focus(); else add.bar.querySelectorAll("button")[i].focus();
+    var firstInv = ADD_STEPS[i][0] === "investments" && add.iv.rows.length === 1 && ivBlank(add.iv.rows[0]);
+    if (first) add.u.rows[0].company.focus(); else if (firstInv) add.iv.rows[0].picker.input.focus(); else add.bar.querySelectorAll("button")[i].focus();
   }
 
   // ---- Add note, sub-task 2 (2026-11-27): Underlyings step ----
@@ -1378,9 +1383,191 @@
     };
   }
 
+  // ---- Add note, sub-task 5a (2026-11-28): Investments step ----
+  // Same rules as Modify investments (C31) and the server (validateInvestment_ / saveAdd): investor picked
+  // from investor.list; Amount > 0, at most 2 decimals; NAV% > 0, at most 6 decimals (default 100); Face
+  // Value = Amount x 100 / NAV%, shown to 2 decimals; Start Date a real date, not after the Final Fixing
+  // Date of the Note step (before the Issue Date is allowed); no two rows with the same investor, amount,
+  // NAV% and start date; at least one investment. A row nobody has touched is ignored (as on Modify).
+  // Sub-task 5b adds "+ New investor" (saved through investor.add, then picked in the row).
+  var addInvFailed = false;
+  async function loadAddInvestors() {
+    addInvFailed = false;
+    var r = await ensureInvestors();
+    if (r.stale || !add || !add.iv) return;
+    if (!r.ok) {
+      if (r.error && r.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
+      addInvFailed = true;
+    }
+    refreshIvStatus(); refreshIvErrors(); renderStepBar();
+  }
+
+  function buildInvestmentsStep() {
+    var s = el("div");
+    s.appendChild(el("p", "muted small count",
+      "Pick each investor from the list (type 2 or more letters of the ID, name or email). NAV% starts at 100; " +
+      "Face value is calculated. Start Date cannot be after the Final Fixing Date. A row left untouched is ignored."));
+    var wrap = el("div", "tablewrap"), t = el("table", "edittable"), hr = el("tr"), tb = el("tbody");
+    t.setAttribute("aria-label", "Investments");
+    [["#", ""], ["Investor", "c-inv"], ["Amount", "c-amt"], ["NAV%", "c-nav"], ["Face value", "c-face"], ["Start date", "c-date"], ["", ""]]
+      .forEach(function (c) { var th = el("th", c[1] || null, c[0]); th.scope = "col"; hr.appendChild(th); });
+    var thead = el("thead"); thead.appendChild(hr); t.appendChild(thead);
+    t.appendChild(tb); wrap.appendChild(t); s.appendChild(wrap);
+    add.iv = { rows: [], body: tb };
+    add.iv.addBtn = el("button", "secondary auto small addrow", "+ Add investment");
+    add.iv.addBtn.type = "button";
+    add.iv.addBtn.addEventListener("click", function () { addInvestmentRow(true); });
+    s.appendChild(add.iv.addBtn);
+    add.iv.status = el("p", "muted small count"); add.iv.status.setAttribute("role", "status");
+    s.appendChild(add.iv.status);
+    return s;
+  }
+  function refreshIvStatus() {
+    var st = add.iv.status;
+    st.textContent = addInvFailed ? "The investor list could not be loaded. Reload the page to try again." :
+      !investorsLoaded ? "Loading investors..." : "";
+    st.className = "small count " + (addInvFailed ? "err" : "muted");
+  }
+
+  function addInvestmentRow(focus) {
+    var r = { touched: {} }, tr = el("tr");
+    r.tr = tr;
+    r.noCell = el("td"); r.noCell.appendChild(el("span", "rowno")); tr.appendChild(r.noCell);
+    function cell(cls, input) {
+      var td = el("td", cls), e = errSpan();
+      td.appendChild(input); td.appendChild(e); tr.appendChild(td);
+      return e;
+    }
+    var pin = cellInput("pickinput", { "aria-label": "Investor" });
+    r.eInv = cell("c-inv", pin);
+    r.amount = cellInput("num", { inputmode: "decimal", maxlength: "18", autocomplete: "off", "aria-label": "Amount" });
+    r.eAmt = cell("c-amt", r.amount);
+    r.nav = cellInput("num", { inputmode: "decimal", maxlength: "12", autocomplete: "off", "aria-label": "NAV%" });
+    r.nav.value = "100";
+    r.eNav = cell("c-nav", r.nav);
+    r.face = cellInput("num", { readonly: "readonly", tabindex: "-1", "aria-label": "Face value (calculated)" });
+    var tdF = el("td", "c-face"); tdF.appendChild(r.face); tr.appendChild(tdF);
+    var din = cellInput("", {});
+    r.eDate = cell("c-date", din);
+    var tdX = el("td"); r.del = el("button", "link", "Delete"); r.del.type = "button";
+    r.del.addEventListener("click", function () { deleteInvestmentRow(r); });
+    tdX.appendChild(r.del); tr.appendChild(tdX);
+    add.iv.body.appendChild(tr);
+
+    r.picker = InvestorPicker.attach(pin, { source: function () { return allInvestors; }, loaded: function () { return investorsLoaded; } });
+    r.date = DateField.attach(din, { label: "Start Date", required: true, maxLabel: "the Final Fixing Date" });
+    din.setAttribute("aria-label", "Start Date");
+    syncIvMax(r);
+
+    function changed(k) { r.touched[k] = true; refreshIvErrors(); renderStepBar(); }
+    [r.amount, r.nav].forEach(function (i) {
+      i.addEventListener("input", function () {
+        var c = i.value.replace(/[^\d.]/g, "");
+        if (c !== i.value) i.value = c;
+        r.face.value = faceText(r.amount.value, r.nav.value);
+        showIvRowErrors(r, {}, i === r.amount ? "amount" : "nav"); renderStepBar();
+      });
+    });
+    r.amount.addEventListener("blur", function () { changed("amount"); });
+    r.nav.addEventListener("blur", function () { changed("nav"); });
+    pin.addEventListener("investorchange", function () { changed("investor"); });
+    din.addEventListener("datechange", function () { changed("date"); });
+
+    add.iv.rows.push(r);
+    renumberInvestments();
+    r.face.value = faceText(r.amount.value, r.nav.value);
+    if (focus) pin.focus();
+  }
+
+  function deleteInvestmentRow(r) {
+    if (add.iv.rows.length <= 1) return;
+    r.picker.close(); r.date.close();
+    add.iv.rows.splice(add.iv.rows.indexOf(r), 1);
+    r.tr.parentNode.removeChild(r.tr);
+    renumberInvestments(); refreshIvErrors(); renderStepBar();
+  }
+  function renumberInvestments() {
+    add.iv.rows.forEach(function (r, i) {
+      r.no = i + 1;
+      r.noCell.firstChild.textContent = String(i + 1);
+      r.del.disabled = add.iv.rows.length <= 1;
+      r.del.setAttribute("aria-label", "Delete investment " + (i + 1));
+    });
+  }
+  // The latest allowed Start Date follows the Final Fixing Date on the Note step.
+  function syncIvMax(only) {
+    var ffd = okDate(add.f.ffd), max = ffd ? DateField.format(ffd) : null;
+    (only ? [only] : add.iv.rows).forEach(function (r) { r.date.setMax(max, "the Final Fixing Date"); });
+  }
+
+  function ivBlank(r) {
+    var nav = r.nav.value.trim();
+    return !r.picker.getId() && !r.picker.input.value.trim() && !r.amount.value.trim() &&
+      (nav === "" || nav === "100") && !r.date.input.value.trim();
+  }
+  // Returns { perRow: [{field: msg}], general: [msg] } for the rows on screen.
+  function ivErrors() {
+    var perRow = [], general = [], seen = {}, filled = 0;
+    add.iv.rows.forEach(function (r) {
+      var e = {};
+      perRow.push(e);
+      if (ivBlank(r)) return;
+      filled++;
+      var a = numCheck(r.amount.value, "Amount", 2), n = numCheck(r.nav.value, "NAV%", 6), d = r.date.check();
+      if (!r.picker.getId()) e.investor = r.picker.input.value.trim() ? "Pick the investor from the list." : "Investor is required.";
+      if (a) e.amount = a;
+      if (n) e.nav = n;
+      if (d) e.date = d;
+      if (!Object.keys(e).length) {
+        var k = investmentKey(r.picker.getId(), r.amount.value, r.nav.value, r.date.getValue());
+        if (seen[k]) e.date = "Same investor, amount, NAV% and start date as investment " + seen[k] + ".";
+        else seen[k] = r.no;
+      }
+    });
+    if (!filled) general.push("At least one investment is required.");
+    return { perRow: perRow, general: general };
+  }
+  function ivErrorList() {
+    var v = ivErrors(), list = v.general.slice();
+    if (addInvFailed) list.unshift("The investor list could not be loaded. Reload the page to try again.");
+    else if (!investorsLoaded) list.unshift("The investor list is still loading.");
+    v.perRow.forEach(function (e, i) {
+      Object.keys(e).forEach(function (k) { list.push("Investment " + (i + 1) + ": " + e[k]); });
+    });
+    return list;
+  }
+  function refreshIvErrors() {
+    if (!add || !add.iv) return;
+    var v = ivErrors();
+    add.iv.rows.forEach(function (r, i) {
+      var e = v.perRow[i], shown = {};
+      Object.keys(e).forEach(function (k) { if (r.touched[k] || add.showAll.investments) shown[k] = e[k]; });
+      showIvRowErrors(r, shown);
+    });
+  }
+  function showIvRowErrors(r, e, only) {
+    [["investor", r.eInv, function (m) { r.picker.setError(m); }],
+     ["amount", r.eAmt, function (m) { r.amount.classList.toggle("invalid", !!m); }],
+     ["nav", r.eNav, function (m) { r.nav.classList.toggle("invalid", !!m); }],
+     ["date", r.eDate, function (m) { r.date.setError(m); }]].forEach(function (f) {
+      if (only && only !== f[0]) return;
+      var m = e[f[0]] || "";
+      f[1].textContent = m; f[1].hidden = !m; f[2](m);
+    });
+  }
+  function ivDirty() { return !!(add && add.iv && add.iv.rows.some(function (r) { return !ivBlank(r); })); }
+  // The note.add investments (Review step uses this). Each item keeps its screen number in "no", so a
+  // server "Investment row N" message can be shown as the screen's row number.
+  function ivPayload() {
+    return add.iv.rows.filter(function (r) { return !ivBlank(r); }).map(function (r) {
+      return { no: r.no, investorId: r.picker.getId(), amount: Number(r.amount.value), nav: Number(r.nav.value), startDate: r.date.getValue() };
+    });
+  }
+
   function closeAddPopups() {
     if (add && add.f) ["ifd", "issue", "ffd", "red"].forEach(function (k) { if (add.f[k] && add.f[k].close) add.f[k].close(); });
     if (add && add.u) add.u.rows.forEach(function (r) { r.pickers.forEach(function (p) { p.close(); }); });
+    if (add && add.iv) add.iv.rows.forEach(function (r) { r.picker.close(); r.date.close(); });
   }
 
   function placeholderPane(title) {
@@ -1390,8 +1577,8 @@
   }
 
   function openAdd() {
-    if (!window.DateField) {
-      setMsg("The date field did not load. Hard refresh (Ctrl+Shift+R), and check that datefield.js is on the site.", "err");
+    if (!window.DateField || !window.InvestorPicker) {
+      setMsg("The date or investor field did not load. Hard refresh (Ctrl+Shift+R), and check that datefield.js and investorpick.js are on the site.", "err");
       return;
     }
     if (notesDirty() && !confirm("Discard your unsaved investment changes?")) return;
@@ -1414,7 +1601,7 @@
     host.appendChild(add.bar);
     ADD_STEPS.forEach(function (s) {
       var p = s[0] === "note" ? buildNoteStep() : s[0] === "underlyings" ? buildUnderlyingsStep() :
-        s[0] === "coupon" ? buildCouponStep() : s[0] === "er" ? buildErStep() : placeholderPane(s[1]);
+        s[0] === "coupon" ? buildCouponStep() : s[0] === "er" ? buildErStep() : s[0] === "investments" ? buildInvestmentsStep() : placeholderPane(s[1]);
       p.hidden = s[0] !== "note";
       add.panes[s[0]] = p;
       host.appendChild(p);
@@ -1437,6 +1624,9 @@
     $("pageBody").textContent = ADD_BODY;
     attachNoteDates();
     addUnderlyingRow(false);
+    addInvestmentRow(false);
+    refreshIvStatus();
+    loadAddInvestors();
     renderStepBar();
     add.f.isin.focus();
   }
