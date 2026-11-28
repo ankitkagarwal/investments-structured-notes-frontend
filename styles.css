@@ -450,3 +450,5 @@ button.stepbtn.err .stepdot { background: var(--err); }
 .dialog h2 { margin: 0 0 6px; }
 .nidmsg { margin: 16px 0 0; min-height: 1.4em; color: var(--muted); font-size: 0.9375rem; }
 .nidmsg.err { padding: 10px 12px; border-radius: 6px; color: var(--err); background: var(--err-bg); }
+/* Notes Add, Review step (2026-11-28) */
+.reviewerr { margin: 16px 0 0; padding: 10px 12px; border-radius: 6px; color: var(--err); background: var(--err-bg); }
