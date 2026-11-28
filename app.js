@@ -875,7 +875,12 @@
       refreshStepErrors(key);
       if (checked) {
         var errs = stepErrorList(key);
-        if (errs.length) { setAddMsg("Please correct the following before going on:", "err", errs); renderStepBar(); return; }
+        if (errs.length) {
+          setAddMsg("Please correct the following before going on:", "err", errs); renderStepBar();
+          var bad = paneFields(add.panes[key]).filter(function (f) { return f.classList.contains("invalid"); })[0];
+          if (bad) bad.focus();
+          return;
+        }
       }
     }
     closeAddPopups();
@@ -886,9 +891,22 @@
     if (ADD_STEPS[i][0] === "er") refreshErErrors();
     if (ADD_STEPS[i][0] === "investments") { syncIvMax(); refreshIvStatus(); refreshIvErrors(); }
     renderStepBar();
-    var first = ADD_STEPS[i][0] === "underlyings" && add.u.rows.length === 1 && underlyingBlank(add.u.rows[0]);
-    var firstInv = ADD_STEPS[i][0] === "investments" && add.iv.rows.length === 1 && ivBlank(add.iv.rows[0]);
-    if (first) add.u.rows[0].company.focus(); else if (firstInv) add.iv.rows[0].picker.input.focus(); else add.bar.querySelectorAll("button")[i].focus();
+    // Keyboard users carry on inside the step: focus its first field, not the step bar.
+    var target = paneFields(add.panes[ADD_STEPS[i][0]])[0];
+    (target || add.bar.querySelectorAll("button")[i]).focus();
+  }
+
+  // The fields of a step pane a keyboard user can reach, in page order. A Y/N group counts once, as its
+  // selected button (Tab lands there first).
+  function paneFields(pane) {
+    var out = [];
+    Array.prototype.forEach.call(pane.querySelectorAll("input, select, textarea, button"), function (f) {
+      if (f.disabled || f.readOnly || f.tabIndex < 0 || f.offsetParent === null) return;
+      var g = f.closest(".pills");
+      if (g) { if (f.getAttribute("aria-checked") !== "true") return; }
+      out.push(f);
+    });
+    return out;
   }
 
   // ---- Add note, sub-task 2 (2026-11-27): Underlyings step ----
