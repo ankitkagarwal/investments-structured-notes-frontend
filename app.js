@@ -634,7 +634,7 @@
   // Barrier % 0 or more. The server (saveAdd / validateHeader_) applies the same rules.
   var ADD_STEPS = [["note", "Note"], ["underlyings", "Underlyings"], ["coupon", "Coupon"],
     ["er", "ER"], ["investments", "Investments"], ["review", "Review"]];
-  var ADD_BUILT = { note: true, underlyings: true, coupon: true, er: true, investments: true }; // steps built so far; the rest show a placeholder
+  var ADD_BUILT = { note: true, underlyings: true, coupon: true, er: true, investments: true, review: true };
   var CURRENCIES = ["USD", "EUR", "GBP", "CHF", "AED"];
   var add = null; // state while adding, otherwise null
 
@@ -815,6 +815,7 @@
     if (key === "coupon") return couponErrorList();
     if (key === "er") return erErrorList();
     if (key === "investments") return ivErrorList();
+    if (key === "review") return allProblems();
     return [];
   }
   function refreshStepErrors(key) {
@@ -851,8 +852,11 @@
       b.setAttribute("aria-label", s[1] + (st === "done" ? ", complete" : st === "err" ? ", needs attention" : ""));
     });
     var last = add.step === ADD_STEPS.length - 1;
-    add.prev.disabled = add.step === 0;
+    add.prev.disabled = add.step === 0 || !!add.saving;
     add.next.hidden = last;
+    add.save.hidden = !last;
+    add.save.disabled = !!add.saving || (last && allProblems().length > 0);
+    add.cancel.disabled = !!add.saving;
   }
 
   function setAddMsg(text, cls, list) {
@@ -869,6 +873,7 @@
 
   // Next checks the current step; picking a step in the bar never blocks, but marks the step left.
   function goStep(i, checked) {
+    if (add.saving) return;
     var key = ADD_STEPS[add.step][0];
     if (ADD_BUILT[key]) {
       add.showAll[key] = true;
@@ -890,6 +895,12 @@
     if (ADD_STEPS[i][0] === "coupon") refreshCouponErrors();
     if (ADD_STEPS[i][0] === "er") refreshErErrors();
     if (ADD_STEPS[i][0] === "investments") { syncIvMax(); refreshIvStatus(); refreshIvErrors(); }
+    if (ADD_STEPS[i][0] === "review") {
+      // Review checks every step, so every step now shows its errors and its red dot.
+      ADD_STEPS.forEach(function (s) { add.showAll[s[0]] = true; refreshStepErrors(s[0]); });
+      syncIvMax(); refreshIvErrors();
+      renderReview();
+    }
     renderStepBar();
     // Keyboard users carry on inside the step: focus its first field, not the step bar.
     var target = paneFields(add.panes[ADD_STEPS[i][0]])[0];
@@ -1761,6 +1772,188 @@
     if (add && add.iv) add.iv.rows.forEach(function (r) { r.picker.close(); r.date.close(); });
   }
 
+  // ---- Add note, sub-task 6 (2026-11-28): Review and Save ----
+  // Review shows what will be saved, step by step, with an Edit link to each step, and lists every
+  // problem left on any step; Save stays off until there are none. Blank underlying and investment rows
+  // are left out (as everywhere else). Save sends note.add {header, underlyings, investments} (never
+  // newInvestors: new investors were already saved through investor.add), then opens the new note
+  // through note.get and reloads note.list. The server numbers the rows it received ("Underlying row N",
+  // "Investment row N"); those are mapped back to the screen numbers, which count blank rows too.
+  var STEP_LABEL = { note: "Note", underlyings: "Underlyings", coupon: "Coupon", er: "ER", investments: "Investments" };
+
+  function allProblems() {
+    var list = [];
+    ["note", "underlyings", "coupon", "er", "investments"].forEach(function (k) {
+      stepErrorList(k).forEach(function (m) { list.push(STEP_LABEL[k] + ": " + m); });
+    });
+    return list;
+  }
+
+  function sentUnderlyings() { return add.u.rows.filter(function (r) { return !underlyingBlank(r); }); }
+
+  function couponHeader() {
+    var c = add.c, drop = c.dropPills.get() === "Y", n = c.start.value.trim(), d = drop && /^\d+$/.test(n) ? periodDate(+n) : null;
+    return {
+      inMemory: c.inMem.get(),
+      couponBarrier: c.barrier.value.trim(),
+      couponFrequency: c.freq.value,
+      yearlyCouponRate: yearlyRate(),
+      couponRollDay: c.roll.value.trim(),
+      couponDrop: drop ? c.drop.value.trim() : "",
+      couponDropStartDate: d ? DateField.format(d) : "",
+      couponBarrierLimit: drop ? c.floor.value.trim() : ""
+    };
+  }
+  function noteAddParams() {
+    var f = add.f, h = {
+      isin: f.isin.value.trim().toUpperCase(),
+      currency: f.currency.value,
+      initialFixingDate: f.ifd.getValue(),
+      issueDate: f.issue.getValue(),
+      term: f.term.value.trim(),
+      finalFixingDate: f.ffd.getValue(),
+      redemptionDate: f.red.getValue(),
+      redemptionBarrier: f.rbar.value.trim()
+    };
+    [couponHeader(), erHeader()].forEach(function (part) { Object.keys(part).forEach(function (k) { h[k] = part[k]; }); });
+    return {
+      header: h,
+      underlyings: sentUnderlyings().map(function (r) {
+        return { companyName: r.company.value.trim(), stockExchange: r.exchange.value.trim().toUpperCase(), ticker: r.ticker.value.trim().toUpperCase(), buyPrice: r.price.value.trim() };
+      }),
+      investments: ivPayload().map(function (x) { return { investorId: x.investorId, amount: x.amount, nav: x.nav, startDate: x.startDate }; })
+    };
+  }
+  // "Underlying row 2" / "Investment row 2" from the server -> the screen's numbers.
+  function addScreenText(msg) {
+    var u = sentUnderlyings(), iv = ivPayload();
+    return String(msg || "")
+      .replace(/Underlying row (\d+)/g, function (m, n) { var r = u[Number(n) - 1]; return "Underlying " + (r ? r.no : n); })
+      .replace(/Investment row (\d+)/g, function (m, n) { var x = iv[Number(n) - 1]; return "Investment " + (x ? x.no : n); });
+  }
+
+  function buildReviewStep() {
+    var s = el("div");
+    add.rv = { body: el("div") };
+    s.appendChild(add.rv.body);
+    return s;
+  }
+  function reviewBlock(title, stepIndex, node) {
+    var sec = el("section", "block"), head = el("div", "blockhead");
+    head.appendChild(el("h3", null, title));
+    var b = el("button", "link", "Edit"); b.type = "button";
+    b.setAttribute("aria-label", "Edit " + title);
+    b.addEventListener("click", function () { goStep(stepIndex, false); });
+    head.appendChild(b); sec.appendChild(head); sec.appendChild(node);
+    return sec;
+  }
+  function pairs(list) {
+    var o = {}, keys = [];
+    list.forEach(function (p) { o[p[0]] = p[1]; keys.push(p[0]); });
+    return facts(o, keys);
+  }
+  function periodText(n, f) {
+    var d = /^\d+$/.test(n) ? periodDate(+n) : null;
+    return n ? (f ? f.unit : "Period") + " " + n + (d ? " (" + DateField.format(d) + ")" : "") : "";
+  }
+
+  function renderReview() {
+    var b = add.rv.body, f = add.f, c = add.c, r = add.r, fq = freqInfo(c.freq.value);
+    clearEl(b);
+    var probs = allProblems();
+    if (probs.length) {
+      var box = el("div", "reviewerr"); box.setAttribute("role", "alert");
+      box.appendChild(el("span", null, "Fix these before saving:"));
+      var ul = el("ul", "errlist"); probs.forEach(function (t) { ul.appendChild(el("li", null, t)); });
+      box.appendChild(ul); b.appendChild(box);
+    } else {
+      b.appendChild(el("p", "muted small count", "Everything is complete. Check the details, then press Save note. Nothing is saved until then."));
+    }
+
+    b.appendChild(reviewBlock("Note", 0, pairs([
+      ["ISIN", f.isin.value.trim().toUpperCase()], ["Currency", f.currency.value],
+      ["Initial Fixing Date", f.ifd.getValue()], ["Issue Date", f.issue.getValue()], ["Term (Months)", f.term.value.trim()],
+      ["Final Fixing Date", f.ffd.getValue()], ["Redemption Date", f.red.getValue()], ["Redemption Barrier %", f.rbar.value.trim()]])));
+
+    b.appendChild(reviewBlock("Underlyings", 1, table("Underlyings", ["#", "Company", "Exchange", "Ticker", "Buy price"],
+      sentUnderlyings().map(function (u) { return [u.no, u.company.value.trim(), u.exchange.value.trim().toUpperCase(), u.ticker.value.trim().toUpperCase(), u.price.value.trim()]; }))));
+
+    var cp = [["In-Memory", c.inMem.get()], ["Coupon Barrier %", c.barrier.value.trim()], ["Frequency", fq ? fq.label : ""],
+      ["Coupon Rate % per " + (fq ? fq.unit.toLowerCase() : "period"), c.rate.value.trim()], ["Yearly Coupon Rate % (saved)", yearlyRate()],
+      ["Roll Day", c.roll.value.trim()], ["Barrier drop", c.dropPills.get()]];
+    if (c.dropPills.get() === "Y") cp.push(["Drop %", c.drop.value.trim()], ["Drop starts", periodText(c.start.value.trim(), fq)], ["Floor %", c.floor.value.trim()]);
+    b.appendChild(reviewBlock("Coupon", 2, pairs(cp)));
+
+    var er = [["ER Applicable", r.applies.get()]];
+    if (r.applies.get() === "Y") {
+      var sm = r.start.value.trim();
+      er.push(["ER Memory Knock-In", r.knockIn.get()],
+        ["ER starts", periodText(sm, fq) + (fq && /^\d+$/.test(sm) ? ", saved as month " + (+sm * fq.months) : "")],
+        ["ER Frequency", fq ? fq.label : ""], ["ER Barrier %", r.barrier.value.trim()], ["ER barrier drop", r.dropPills.get()]);
+      if (r.dropPills.get() === "Y") er.push(["ER Drop %", r.drop.value.trim()], ["ER drop starts", periodText(r.dstart.value.trim(), fq)], ["ER Floor %", r.floor.value.trim()]);
+    }
+    b.appendChild(reviewBlock("Early Redemption (ER)", 3, pairs(er)));
+
+    var rows = add.iv.rows.filter(function (x) { return !ivBlank(x); });
+    var blanks = add.iv.rows.length - rows.length;
+    var ivNode = el("div");
+    ivNode.appendChild(table("Investments", ["#", "Investor", "Amount", "NAV%", "Face value", "Start date"],
+      rows.map(function (x) { return [x.no, x.picker.input.value.trim(), x.amount.value.trim(), x.nav.value.trim(), x.face.value, x.date.getValue()]; })));
+    if (blanks) ivNode.appendChild(el("p", "muted small count", blanks + (blanks === 1 ? " blank row is" : " blank rows are") + " left out."));
+    b.appendChild(reviewBlock("Investments", 4, ivNode));
+  }
+
+  async function saveNote() {
+    if (!add || add.saving) return;
+    var probs = allProblems();
+    if (probs.length) { renderReview(); setAddMsg(""); return; }
+    var a = add, tok = token, params = noteAddParams(), isin = params.header.isin;
+    a.saving = true; renderStepBar(); setAddMsg("Saving...");
+    var res = await callApi("note.add", params, tok);
+    if (add !== a || tok !== token) return;
+    if (!res.ok && res.error && res.error.code === "NETWORK_ERROR") {
+      // The save may have reached the server anyway: look before saying it failed (contract §3).
+      setAddMsg("No answer from the server. Checking whether " + isin + " was saved...");
+      var chk = await callApi("note.get", { isin: isin }, tok);
+      if (add !== a || tok !== token) return;
+      if (chk.ok && chk.data) { finishSave(isin, "Structured Note " + isin + " is saved.", chk.data); return; }
+      if (chk.error && chk.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
+      a.saving = false; renderStepBar();
+      setAddMsg(chk.error && chk.error.code === "NOT_FOUND" ? "The note was not saved because the server could not be reached. Press Save note to try again." :
+        "Could not confirm the save. Search for " + isin + " before trying again.", "err");
+      return;
+    }
+    if (!res.ok) {
+      a.saving = false; renderStepBar();
+      if (res.error && res.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
+      if (res.error && res.error.code === "CONFLICT" && /ISIN/i.test(res.error.message || "")) {
+        setAddMsg("ISIN " + isin + " already exists, so this note was not saved. Find it with the search to view or modify it.", "err");
+        return;
+      }
+      setAddMsg("Not saved: " + addScreenText(errText(res.error)), "err");
+      return;
+    }
+    finishSave(isin, String(res.data && res.data.message || "Structured Note " + isin + " saved."), null);
+  }
+
+  async function finishSave(isin, done, data) {
+    var tok = token;
+    leaveAdd();
+    loadNotes(); // the new note joins the search list
+    var seq = ++noteSeq;
+    if (!data) {
+      setMsg(done + " Opening it...");
+      var g = await callApi("note.get", { isin: isin }, tok);
+      if (seq !== noteSeq || tok !== token) return;
+      if (g.error && g.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
+      if (!(g.ok && g.data)) { setMsg(done + " It could not be opened; search for " + isin + ".", "ok"); return; }
+      data = g.data;
+    }
+    $("isin").value = isin;
+    renderNote(data);
+    setMsg(done, "ok");
+  }
+
   function placeholderPane(title) {
     var p = el("div");
     p.appendChild(el("p", "muted", title + " is built in a later step of Notes Add."));
@@ -1792,7 +1985,7 @@
     host.appendChild(add.bar);
     ADD_STEPS.forEach(function (s) {
       var p = s[0] === "note" ? buildNoteStep() : s[0] === "underlyings" ? buildUnderlyingsStep() :
-        s[0] === "coupon" ? buildCouponStep() : s[0] === "er" ? buildErStep() : s[0] === "investments" ? buildInvestmentsStep() : placeholderPane(s[1]);
+        s[0] === "coupon" ? buildCouponStep() : s[0] === "er" ? buildErStep() : s[0] === "investments" ? buildInvestmentsStep() : s[0] === "review" ? buildReviewStep() : placeholderPane(s[1]);
       p.hidden = s[0] !== "note";
       add.panes[s[0]] = p;
       host.appendChild(p);
@@ -1807,7 +2000,10 @@
     cancel.addEventListener("click", cancelAdd);
     add.next = el("button", "primary inline", "Next ›"); add.next.type = "button";
     add.next.addEventListener("click", function () { goStep(add.step + 1, true); });
-    right.appendChild(cancel); right.appendChild(add.next);
+    add.save = el("button", "primary inline", "Save note"); add.save.type = "button"; add.save.hidden = true;
+    add.save.addEventListener("click", saveNote);
+    add.cancel = cancel;
+    right.appendChild(cancel); right.appendChild(add.next); right.appendChild(add.save);
     nav.appendChild(add.prev); nav.appendChild(right);
     host.appendChild(nav);
 
@@ -1832,6 +2028,7 @@
     $("pageBody").textContent = NOTES_BODY;
   }
   function cancelAdd() {
+    if (add && add.saving) return; // the note may already be on its way to the server
     if (addDirty() && !confirm("Discard the new note you started?")) return;
     leaveAdd();
     $("isin").focus();
