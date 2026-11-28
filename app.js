@@ -118,6 +118,7 @@
   }
 
   function sessionEnded() {
+    closeNewInvestor(false);
     clearToken(); email = "";
     showView("email");
     setMsg("Your session has ended. Please sign in again.");
@@ -1389,7 +1390,6 @@
   // Value = Amount x 100 / NAV%, shown to 2 decimals; Start Date a real date, not after the Final Fixing
   // Date of the Note step (before the Issue Date is allowed); no two rows with the same investor, amount,
   // NAV% and start date; at least one investment. A row nobody has touched is ignored (as on Modify).
-  // Sub-task 5b adds "+ New investor" (saved through investor.add, then picked in the row).
   var addInvFailed = false;
   async function loadAddInvestors() {
     addInvFailed = false;
@@ -1406,7 +1406,8 @@
     var s = el("div");
     s.appendChild(el("p", "muted small count",
       "Pick each investor from the list (type 2 or more letters of the ID, name or email). NAV% starts at 100; " +
-      "Face value is calculated. Start Date cannot be after the Final Fixing Date. A row left untouched is ignored."));
+      "Face value is calculated. Start Date cannot be after the Final Fixing Date. A row left untouched is ignored. " +
+      "Use + New investor for someone not on the list yet."));
     var wrap = el("div", "tablewrap"), t = el("table", "edittable"), hr = el("tr"), tb = el("tbody");
     t.setAttribute("aria-label", "Investments");
     [["#", ""], ["Investor", "c-inv"], ["Amount", "c-amt"], ["NAV%", "c-nav"], ["Face value", "c-face"], ["Start date", "c-date"], ["", ""]]
@@ -1417,7 +1418,14 @@
     add.iv.addBtn = el("button", "secondary auto small addrow", "+ Add investment");
     add.iv.addBtn.type = "button";
     add.iv.addBtn.addEventListener("click", function () { addInvestmentRow(true); });
-    s.appendChild(add.iv.addBtn);
+    var nb = el("button", "secondary auto small addrow", "+ New investor");
+    nb.type = "button";
+    nb.addEventListener("click", openNewInvestor);
+    var btns = el("div", "rowbtns"); btns.appendChild(add.iv.addBtn); btns.appendChild(nb);
+    // A field's blur can show an error that moves these buttons between press and release, which
+    // loses the click; not taking focus on press keeps the blur until after the click.
+    [add.iv.addBtn, nb].forEach(function (b) { b.addEventListener("mousedown", function (ev) { ev.preventDefault(); }); });
+    s.appendChild(btns);
     add.iv.status = el("p", "muted small count"); add.iv.status.setAttribute("role", "status");
     s.appendChild(add.iv.status);
     return s;
@@ -1564,6 +1572,171 @@
     });
   }
 
+  // ---- Add note, sub-task 5b (2026-11-28): "+ New investor" on the Investments step ----
+  // Same form and checks as Add investor on the Investors page (C30): names letters A to Z only, max 25;
+  // email max 254 with the same format check; both ISD codes default UAE (971) and are picked from the
+  // list; contact ISD and number copy into WhatsApp until WhatsApp is changed by hand; ISD plus number
+  // max 15 digits; the five consents default N; a duplicate (first name, last name, email) is caught
+  // against the loaded list, and the server CONFLICT stays the final check. The investor is saved at once
+  // through investor.add (never newInvestors on note.add), so it exists even if the note is not saved.
+  // It is then picked in the first row without an investor, or in a new row if every row has one.
+  var nid = null; // the open New investor dialog, otherwise null
+  // Escape anywhere closes the dialog (focus can be on the page body after a disabled button). The country
+  // list stops Escape while it is open, so this only fires when no list is open.
+  document.addEventListener("keydown", function (ev) {
+    if (nid && ev.key === "Escape" && !ev.defaultPrevented) { ev.preventDefault(); cancelNewInvestor(); }
+  });
+
+  function openNewInvestor() {
+    if (!window.IsdField) { setAddMsg("The country selector did not load. Hard refresh (Ctrl+Shift+R), and check that isd.js and countries.js are on the site.", "err"); return; }
+    if (!investorsLoaded) { setAddMsg(addInvFailed ? "The investor list could not be loaded. Reload the page to try again." : "The investor list is still loading. Try again in a moment.", "err"); return; }
+    closeAddPopups(); setAddMsg("");
+    var d = { e: {}, waManual: false, opener: document.activeElement };
+    d.ov = el("div", "overlay");
+    var box = el("div", "dialog");
+    box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); box.setAttribute("aria-labelledby", "nidTitle");
+    var h = el("h2", null, "New investor"); h.id = "nidTitle"; box.appendChild(h);
+    box.appendChild(el("p", "muted small", "The investor is saved as soon as you press Add investor, even if the note is not saved afterwards. Then they are picked in the investments table."));
+
+    var g1 = el("div", "formgrid");
+    d.first = textInput({ maxlength: "25", autocomplete: "off", spellcheck: "false" });
+    addField(g1, "First name", d.first);
+    d.last = textInput({ maxlength: "25", autocomplete: "off", spellcheck: "false" });
+    addField(g1, "Last name", d.last);
+    d.email = textInput({ maxlength: "254", autocomplete: "off", spellcheck: "false", inputmode: "email", placeholder: "name@company.com" });
+    d.email.type = "email";
+    addField(g1, "Email", d.email);
+    box.appendChild(block("Investor", g1));
+
+    var g2 = el("div", "formgrid");
+    var cIsd = textInput({ placeholder: "Type a country or code" }); cIsd.classList.add("isdinput");
+    addField(g2, "Contact ISD code", cIsd);
+    d.cNum = textInput({ inputmode: "numeric", maxlength: "15", autocomplete: "off" });
+    addField(g2, "Contact number", d.cNum);
+    var wIsd = textInput({ placeholder: "Type a country or code" }); wIsd.classList.add("isdinput");
+    addField(g2, "WhatsApp ISD code", wIsd);
+    d.wNum = textInput({ inputmode: "numeric", maxlength: "15", autocomplete: "off" });
+    addField(g2, "WhatsApp number", d.wNum);
+    box.appendChild(block("Contact details", g2));
+
+    var g3 = el("div", "formgrid");
+    d.pills = {};
+    [["emailConsent", "Email"], ["whatsappConsent", "WhatsApp"], ["couponConsent", "Coupon payout"],
+     ["earlyConsent", "ER payout"], ["redemptionConsent", "Redemption payout"]].forEach(function (c) {
+      d.pills[c[0]] = ynPills(c[1], "N");
+      g3.appendChild(d.pills[c[0]].node);
+    });
+    box.appendChild(block("Communication consent", g3));
+
+    d.msg = el("div", "nidmsg"); d.msg.setAttribute("role", "status"); box.appendChild(d.msg);
+    var act = el("div", "actions");
+    d.save = el("button", "primary inline", "Add investor"); d.save.type = "button";
+    d.save.addEventListener("click", submitNewInvestor);
+    var cancel = el("button", "secondary auto", "Cancel"); cancel.type = "button";
+    cancel.addEventListener("click", function () { cancelNewInvestor(); });
+    act.appendChild(d.save); act.appendChild(cancel); box.appendChild(act);
+    d.ov.appendChild(box);
+
+    document.body.appendChild(d.ov);
+    d.isd = { c: IsdField.attach(cIsd), w: IsdField.attach(wIsd) };
+    d.isd.c.setCode(DEFAULT_ISD); d.isd.w.setCode(DEFAULT_ISD);
+    d.waLast = { isd: DEFAULT_ISD, num: "" };
+    [d.cNum, d.wNum].forEach(function (i) {
+      i.addEventListener("input", function () { var c = i.value.replace(/\D/g, ""); if (c !== i.value) i.value = c; });
+    });
+    ["input", "change", "click", "keyup", "focusout"].forEach(function (t) {
+      d.ov.addEventListener(t, function () { setTimeout(nidSyncWa, 0); }, true);
+    });
+    nid = d;
+    d.snap = nidVals();
+    $("viewHome").inert = true;
+    d.first.focus();
+  }
+
+  // As syncWa on the Investors page: a WhatsApp value that differs from the last copied one was edited.
+  function nidSyncWa() {
+    var d = nid;
+    if (!d || d.waManual) return;
+    var wIsd = d.isd.w.getCode(), wNum = d.wNum.value;
+    if (wIsd !== d.waLast.isd || wNum !== d.waLast.num) { d.waManual = true; return; }
+    var cIsd = d.isd.c.getCode(), cNum = d.cNum.value;
+    if (cIsd && cIsd !== wIsd) d.isd.w.setCode(cIsd);
+    if (cNum !== wNum) d.wNum.value = cNum;
+    d.waLast = { isd: d.isd.w.getCode(), num: d.wNum.value };
+  }
+
+  function nidVals() {
+    var d = nid, v = {
+      firstName: d.first.value.trim(), lastName: d.last.value.trim(), email: d.email.value.trim(),
+      contactIsdCode: d.isd.c.getCode(), contactNumber: d.cNum.value.trim(),
+      whatsappIsdCode: d.isd.w.getCode(), whatsappNumber: d.wNum.value.trim()
+    };
+    Object.keys(d.pills).forEach(function (k) { v[k] = d.pills[k].get(); });
+    return v;
+  }
+  function setNidMsg(t, cls) { nid.msg.textContent = t || ""; nid.msg.className = "nidmsg" + (cls ? " " + cls : ""); }
+
+  function closeNewInvestor(focusBack) {
+    var d = nid;
+    if (!d) return;
+    nid = null;
+    if (d.ov.parentNode) d.ov.parentNode.removeChild(d.ov);
+    $("viewHome").inert = false;
+    if (focusBack && d.opener && document.contains(d.opener)) d.opener.focus();
+  }
+  function cancelNewInvestor() {
+    if (!nid || nid.busy) return;
+    var v = nidVals(), dirty = Object.keys(nid.snap).some(function (k) { return v[k] !== nid.snap[k]; });
+    if (dirty && !confirm("Discard the new investor?")) return;
+    closeNewInvestor(true);
+  }
+
+  async function submitNewInvestor() {
+    var d = nid;
+    if (!d || d.busy) return;
+    nidSyncWa();
+    var v = nidVals(), bad = validateAdd(v);
+    if (bad) { setNidMsg(bad, "err"); return; }
+    var dup = findDuplicate(v);
+    if (dup) { setNidMsg("This investor already exists as " + dup.investorId + " (same first name, last name and email). Close this and pick them in the table.", "err"); return; }
+    var tok = token;
+    d.busy = true; busy(d.save, true); setNidMsg("Adding...");
+    var r = await callApi("investor.add", { investor: v }, tok);
+    d.busy = false; busy(d.save, false);
+    if (nid !== d || tok !== token) return;
+    if (!(r.ok && r.data && r.data.investorId)) d.save.focus();
+    if (!(r.ok && r.data && r.data.investorId)) {
+      if (r.error && r.error.code === "UNAUTHENTICATED") { closeNewInvestor(false); sessionEnded(); return; }
+      if (r.error && r.error.code === "CONFLICT") { setNidMsg("An investor with this first name, last name and email already exists.", "err"); return; }
+      if (r.error && r.error.code === "NETWORK_ERROR") {
+        setNidMsg("Could not confirm the save. Close this, then search for the investor in the table (or on the Investors page) before adding them again.", "err");
+        return;
+      }
+      setNidMsg(errText(r.error), "err");
+      return;
+    }
+    var id = r.data.investorId;
+    d.busy = true; busy(d.save, true); setNidMsg("Investor " + id + " added. Refreshing the investor list...");
+    investorsLoaded = false;
+    var list = await ensureInvestors();
+    if (!investorsLoaded) {
+      // The reload failed: keep the list already loaded and add the new investor to it.
+      allInvestors = allInvestors.concat([{ investorId: id, firstName: v.firstName, lastName: v.lastName, email: v.email }]);
+      investorsLoaded = true;
+    }
+    if (list && list.error && list.error.code === "UNAUTHENTICATED") { closeNewInvestor(false); sessionEnded(); return; }
+    if (nid !== d) return;
+    closeNewInvestor(false);
+    if (!add || !add.iv) return;
+    var row = add.iv.rows.filter(function (x) { return !x.picker.getId(); })[0];
+    if (!row) { addInvestmentRow(false); row = add.iv.rows[add.iv.rows.length - 1]; }
+    row.picker.setId(id);
+    row.touched.investor = true;
+    refreshIvErrors(); renderStepBar();
+    setAddMsg("Investor " + id + " added and picked in investment " + row.no + ".", "ok");
+    row.amount.focus();
+  }
+
   function closeAddPopups() {
     if (add && add.f) ["ifd", "issue", "ffd", "red"].forEach(function (k) { if (add.f[k] && add.f[k].close) add.f[k].close(); });
     if (add && add.u) add.u.rows.forEach(function (r) { r.pickers.forEach(function (p) { p.close(); }); });
@@ -1632,6 +1805,7 @@
   }
 
   function leaveAdd() {
+    closeNewInvestor(false);
     closeAddPopups();
     add = null;
     var host = $("noteAdd");
