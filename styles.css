@@ -442,3 +442,11 @@ button.stepbtn.err .stepdot { background: var(--err); }
 .fieldhint:empty { display: none; }
 .field input[readonly] { color: var(--muted); background: var(--page); cursor: default; }
 .count.err { color: var(--err); }
+/* Notes Add, Investments step: row buttons and the New investor dialog (2026-11-28) */
+.rowbtns { display: flex; flex-wrap: wrap; gap: 10px; }
+#addMsg.ok { color: var(--ok); }
+.overlay { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: flex-start; justify-content: center; padding: 40px 16px; overflow-y: auto; background: rgba(11, 22, 32, 0.45); }
+.dialog { width: min(760px, 100%); padding: 24px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 16px 40px rgba(11, 22, 32, 0.25); }
+.dialog h2 { margin: 0 0 6px; }
+.nidmsg { margin: 16px 0 0; min-height: 1.4em; color: var(--muted); font-size: 0.9375rem; }
+.nidmsg.err { padding: 10px 12px; border-radius: 6px; color: var(--err); background: var(--err-bg); }
