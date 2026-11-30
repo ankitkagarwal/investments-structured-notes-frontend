@@ -452,3 +452,21 @@ button.stepbtn.err .stepdot { background: var(--err); }
 .nidmsg.err { padding: 10px 12px; border-radius: 6px; color: var(--err); background: var(--err-bg); }
 /* Notes Add, Review step (2026-11-28) */
 .reviewerr { margin: 16px 0 0; padding: 10px 12px; border-radius: 6px; color: var(--err); background: var(--err-bg); }
+
+/* Note view tabs: Details | Observations (2026-11-30) */
+.tabs { display: flex; gap: 2px; overflow-x: auto; margin: 16px 0 0; border-bottom: 1px solid var(--line-soft); }
+button.tabbtn {
+  margin-bottom: -1px;
+  padding: 8px 14px;
+  color: var(--muted);
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+button.tabbtn:hover { color: var(--ink); }
+button.tabbtn[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+.tabpane:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+.tabpane > .muted:only-child { margin: 20px 0 0; }
