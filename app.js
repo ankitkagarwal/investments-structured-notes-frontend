@@ -340,6 +340,8 @@
     return ids.sort(function (a, b) { return noteWho(a).localeCompare(noteWho(b)); });
   }
 
+  function obsPastDue(r) { return !r.result && r.actualDate < isoKey(new Date()); }   // the engine runs dates before today
+  
   function renderObs(o) {
     var pane = o.pane;
     clearEl(pane);
@@ -351,7 +353,7 @@
     var dSel = el("select"), d0 = el("option", null, "All dates");
     d0.value = ""; dSel.appendChild(d0);
     o.sched.rows.forEach(function (r) {
-      var op = el("option", null, isoToDmy(r.actualDate) + (r.result ? "" : " (upcoming)"));
+      var op = el("option", null, isoToDmy(r.actualDate) + (r.result ? "" : obsPastDue(r) ? " (pending run)" : " (upcoming)"));
       op.value = r.actualDate; dSel.appendChild(op);
     });
     addField(bar, "Observation date", dSel);
@@ -429,7 +431,7 @@
     rows.forEach(function (r) {
       var res = processedResult(r), ps = by[r.actualDate] || [], rel = releasedOn(byInv, r.actualDate);
       var lines = ps.length > 0 || rel.length > 0, open = lines && !!o.open[r.actualDate];
-      var tr = el("tr", r.result ? null : "fut");
+      var tr = el("tr", r.result || obsPastDue(r) ? null : "fut");
 
       var td = el("td", null, isoToDmy(r.actualDate));
       if (r.seq === s.nextSeq) td.appendChild(pill("Next", "next"));
@@ -438,6 +440,7 @@
       var tw = el("td");
       if (res) tw.textContent = pct(res.worstOfPct) + " " + (res.worstOfTicker || "");
       else if (r.result) tw.appendChild(pill("Price pending", "wait"));
+      else if (obsPastDue(r)) tw.appendChild(pill("Pending observation run", "wait"));
       else tw.appendChild(el("span", "muted2", "Upcoming"));
       tr.appendChild(tw);
 
