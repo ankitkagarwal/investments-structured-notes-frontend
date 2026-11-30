@@ -216,20 +216,17 @@
 
   function renderNote(d) {
     noteData = d; inv = null;
-    var h = d.header || {}, profiles = d.profiles || [], byId = {}, out = $("noteResult");
-    profiles.forEach(function (p) { byId[p["Investor ID"]] = p; });
-    function who(id) {
-      var p = byId[id];
-      return p ? (String(p["First Name"] || "") + " " + String(p["Last Name"] || "")).trim() + " (" + id + ")" : id;
-    }
+    var h = d.header || {}, profiles = d.profiles || [], out = $("noteResult");
     clearNote();
     var head = el("div", "notehead");
     head.appendChild(el("h2", null, val(h.ISIN)));
     if (h.Currency) head.appendChild(el("span", "envtag", String(h.Currency)));
     out.appendChild(head);
-    out.appendChild(block("Note details", facts(h, ["Initial Fixing Date", "Issue Date", "Term (Months)", "Final Fixing Date", "Redemption Date", "Redemption Barrier %"])));
-    out.appendChild(block("Coupon", facts(h, ["Coupon Barrier %", "Yearly Coupon Rate %", "Coupon Frequency (Months)", "Coupon Roll Day", "In-Memory Applicable", "Coupon Barrier Drop %", "Coupon Barrier Drop Start Date", "Coupon Barrier Limit %"])));
-    out.appendChild(block("Early Redemption (ER)", facts(h, [
+
+    var tabs = noteTabs(out), det = tabs.details;
+    det.appendChild(block("Note details", facts(h, ["Initial Fixing Date", "Issue Date", "Term (Months)", "Final Fixing Date", "Redemption Date", "Redemption Barrier %"])));
+    det.appendChild(block("Coupon", facts(h, ["Coupon Barrier %", "Yearly Coupon Rate %", "Coupon Frequency (Months)", "Coupon Roll Day", "In-Memory Applicable", "Coupon Barrier Drop %", "Coupon Barrier Drop Start Date", "Coupon Barrier Limit %"])));
+    det.appendChild(block("Early Redemption (ER)", facts(h, [
       ["Early Redemption Applicable", "ER Applicable"],
       ["Early Redemption Memory Knock-In Applicable", "ER Memory Knock-In Applicable"],
       ["Early Redemption Start Month", "ER Start Month"],
@@ -239,16 +236,58 @@
       ["Early Redemption Drop Start Date", "ER Drop Start Date"],
       ["Early Redemption Barrier Limit %", "ER Barrier Limit %"]
     ])));
-    out.appendChild(block("Underlyings", table("Underlyings", ["Company", "Exchange", "Ticker", "Buy price"],
+    det.appendChild(block("Underlyings", table("Underlyings", ["Company", "Exchange", "Ticker", "Buy price"],
       (d.underlyings || []).map(function (u) { return [u["Company Name"], u["Stock Exchange"], u.Ticker, u["Buy Price (Initial Fixing Level)"]]; }))));
-    out.appendChild(investmentsSection());
-    out.appendChild(block("Investors", table("Investors", ["Investor ID", "Name", "Email", "Contact", "WhatsApp", "Email consent", "WhatsApp consent", "Coupon consent", "ER consent", "Redemption consent"],
+    det.appendChild(investmentsSection());
+    det.appendChild(block("Investors", table("Investors", ["Investor ID", "Name", "Email", "Contact", "WhatsApp", "Email consent", "WhatsApp consent", "Coupon consent", "ER consent", "Redemption consent"],
       profiles.map(function (p) {
         return [p["Investor ID"], (String(p["First Name"] || "") + " " + String(p["Last Name"] || "")).trim(), p["Email ID"],
           phone(p["Contact Number ISD Code"], p["Contact Number"]), phone(p["WhatsApp Number ISD Code"], p["WhatsApp Number"]),
           p["Email Consent"], p["WhatsApp Consent"], p["Communication Consent - Coupon Payout"],
           p["Communication Consent - Early Redemption Payout"], p["Communication Consent - Redemption Payout"]];
       }))));
+  }
+
+  // ---- Note view tabs (2026-11-30): Details (the page as before, Modify included) and Observations ----
+  // One tab bar under the ISIN heading (decision 2026-11-27: no more tabs than these two). A new note
+  // always opens on Details. Switching closes Modify's pop-up lists but keeps unsaved Modify rows.
+  // Keyboard: the selected tab is in the Tab order; Left/Right/Home/End move between tabs.
+  var NOTE_TABS = [["details", "Details"], ["obs", "Observations"]];
+  function noteTabs(out) {
+    var bar = el("div", "tabs"), btns = [], panes = [];
+    bar.setAttribute("role", "tablist");
+    bar.setAttribute("aria-label", "Note sections");
+    out.appendChild(bar);
+    NOTE_TABS.forEach(function (t, i) {
+      var b = el("button", "tabbtn", t[1]), p = el("div", "tabpane");
+      b.type = "button"; b.id = "ntab_" + t[0];
+      b.setAttribute("role", "tab"); b.setAttribute("aria-controls", "npane_" + t[0]);
+      p.id = "npane_" + t[0]; p.setAttribute("role", "tabpanel"); p.setAttribute("aria-labelledby", b.id);
+      b.addEventListener("click", function () { select(i, false); });
+      b.addEventListener("keydown", function (ev) {
+        var n = ev.key === "ArrowRight" ? (i + 1) % btns.length : ev.key === "ArrowLeft" ? (i - 1 + btns.length) % btns.length :
+          ev.key === "Home" ? 0 : ev.key === "End" ? btns.length - 1 : -1;
+        if (n < 0) return;
+        ev.preventDefault(); select(n, true);
+      });
+      bar.appendChild(b); out.appendChild(p);
+      btns.push(b); panes.push(p);
+    });
+    panes[1].tabIndex = 0; // the placeholder has nothing focusable; lets keyboard users reach its text
+    panes[1].appendChild(el("p", "muted", "The observations table comes in the next step."));
+
+    function select(i, focus) {
+      closeModifyPopups();
+      btns.forEach(function (b, n) {
+        var on = n === i;
+        b.setAttribute("aria-selected", on ? "true" : "false");
+        b.tabIndex = on ? 0 : -1;
+        panes[n].hidden = !on;
+      });
+      if (focus) btns[i].focus();
+    }
+    select(0, false);
+    return { details: panes[0], obs: panes[1] };
   }
 
 
