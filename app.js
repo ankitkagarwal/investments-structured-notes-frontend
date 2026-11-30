@@ -236,8 +236,9 @@
       ["Early Redemption Drop Start Date", "ER Drop Start Date"],
       ["Early Redemption Barrier Limit %", "ER Barrier Limit %"]
     ])));
-    det.appendChild(block("Underlyings", table("Underlyings", ["Company", "Exchange", "Ticker", "Buy price"],
-      (d.underlyings || []).map(function (u) { return [u["Company Name"], u["Stock Exchange"], u.Ticker, u["Buy Price (Initial Fixing Level)"]]; }))));
+    var ub = block("Underlyings", underlyingsTable(d, null));
+    det.appendChild(ub);
+    loadBarrierLevels(ub);
     det.appendChild(investmentsSection());
     det.appendChild(block("Investors", table("Investors", ["Investor ID", "Name", "Email", "Contact", "WhatsApp", "Email consent", "WhatsApp consent", "Coupon consent", "ER consent", "Redemption consent"],
       profiles.map(function (p) {
@@ -246,6 +247,81 @@
           p["Email Consent"], p["WhatsApp Consent"], p["Communication Consent - Coupon Payout"],
           p["Communication Consent - Early Redemption Payout"], p["Communication Consent - Redemption Payout"]];
       }))));
+  }
+
+  // ---- Barrier levels on the Details tab's Underlyings table (2026-11-30) ----
+  // Level = barrier % x buy price, per underlying. Coupon %: the note.schedule row at nextSeq; ER %: the
+  // first ER date at or after it (the next date can be a coupon-only date). Once the note has ended (no
+  // nextSeq row), both come from the last observed date and are labelled "at last observation". Redemption
+  // %: the header's (no step-down). ER columns only when ER Applicable is Y. note.schedule is loaded once
+  // per note and shared with the Observations tab (noteSchedule).
+  function noteSchedule(nd, tok) {
+    if (!nd.schedP) {
+      nd.schedP = callApi("note.schedule", { isin: String((nd.header || {}).ISIN || "").toUpperCase() }, tok)
+        .then(function (r) { if (!(r.ok && r.data && Array.isArray(r.data.rows))) nd.schedP = null; return r; });
+    }
+    return nd.schedP;
+  }
+  function barrierBasis(s) {
+    var rows = s.rows || [], find = function (q) { for (var i = 0; i < rows.length; i++) if (rows[i].seq === q) return rows[i]; return null; };
+    var cur = s.nextSeq != null ? find(s.nextSeq) : null, ended = !cur;
+    if (ended) cur = s.lastObservedSeq != null ? find(s.lastObservedSeq) : null;
+    if (!cur) return null;
+    var er = null;
+    if (ended) rows.forEach(function (r) { if (r.isEr && r.seq <= cur.seq) er = r; });
+    else for (var i = 0; i < rows.length; i++) if (rows[i].isEr && rows[i].seq >= cur.seq) { er = rows[i]; break; }
+    return { ended: ended, cur: cur, er: er };
+  }
+  function level(p, buy) {
+    var a = Number(p), b = Number(buy);
+    return (p === null || p === undefined || p === "" || buy === null || buy === undefined || buy === "" || !isFinite(a) || !isFinite(b)) ? "\u2014" : amt(a / 100 * b);
+  }
+  // st: null while loading, {basis} when loaded, {error} when it failed.
+  function underlyingsTable(d, st) {
+    var h = d.header || {}, hasEr = String(h["Early Redemption Applicable"] || "").toUpperCase() === "Y";
+    var b = st && st.basis, wait = !st ? "..." : "\u2014";
+    var cp = b ? b.cur.couponBarrierPct : null, ep = b && b.er ? b.er.erBarrierPct : null, rp = h["Redemption Barrier %"];
+    var cols = ["Company", "Exchange", "Ticker", "Buy price", "Coupon barrier " + (b ? pct(cp) : "")];
+    if (hasEr) cols.push("ER barrier " + (b ? pct(ep) : ""));
+    cols.push("Redemption barrier " + pct(rp));
+    var rows = (d.underlyings || []).map(function (u) {
+      var buy = u["Buy Price (Initial Fixing Level)"], r = [u["Company Name"], u["Stock Exchange"], u.Ticker, buy, b ? level(cp, buy) : wait];
+      if (hasEr) r.push(b ? level(ep, buy) : wait);
+      r.push(level(rp, buy));
+      return r;
+    });
+    var box = el("div");
+    box.appendChild(table("Underlyings", cols.map(function (c) { return c.trim(); }), rows));
+    var note = el("p", "muted obsnote");
+    if (!st) note.textContent = "Loading barrier levels...";
+    else if (st.error) note.textContent = st.error;
+    else if (!b) note.textContent = "Coupon and ER levels appear once the note has an observation schedule. Level = barrier % \u00d7 buy price.";
+    else {
+      var at = b.ended ? "at last observation" : "at next observation";
+      var t = "Coupon barrier " + at + ", " + isoToDmy(b.cur.actualDate) + ".";
+      if (hasEr) t += b.er ? " ER barrier " + at.replace("observation", "ER date") + ", " + isoToDmy(b.er.actualDate) + "." : " No ER date " + (b.ended ? "was observed." : "left.");
+      note.textContent = t + " Redemption barrier is fixed, checked on the Final Fixing Date. Level = barrier % \u00d7 buy price.";
+    }
+    box.appendChild(note);
+    if (st && st.retry) {
+      var again = el("button", "link", "Try again"); again.type = "button";
+      again.addEventListener("click", st.retry);
+      note.appendChild(document.createTextNode(" ")); note.appendChild(again);
+    }
+    return box;
+  }
+  async function loadBarrierLevels(sec) {
+    var seq = noteSeq, tok = token, nd = noteData;
+    function show(st) { if (sec.lastChild) sec.removeChild(sec.lastChild); sec.appendChild(underlyingsTable(nd, st)); }
+    var r = await noteSchedule(nd, tok);
+    if (seq !== noteSeq || tok !== token || noteData !== nd) return;   // another note, a re-render or signed out
+    if (r.error && r.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
+    if (!(r.ok && r.data && Array.isArray(r.data.rows))) {
+      show({ error: "Barrier levels could not be loaded: " + errText(r.error),
+        retry: function () { show(null); loadBarrierLevels(sec); } });
+      return;
+    }
+    show({ basis: r.data.scheduleReady ? barrierBasis(r.data) : null });
   }
 
   // ---- Note view tabs (2026-11-30): Details (the page as before, Modify included) and Observations ----
@@ -314,7 +390,7 @@
     var seq = noteSeq, tok = token, nd = noteData, isin = String((nd.header || {}).ISIN || "").toUpperCase();
     clearEl(pane);
     pane.appendChild(el("p", "muted obsnote", "Loading observations..."));
-    var res = await Promise.all([callApi("note.schedule", { isin: isin }, tok), callApi("payout.list", { isin: isin }, tok)]);
+    var res = await Promise.all([noteSchedule(nd, tok), callApi("payout.list", { isin: isin }, tok)]);
     if (seq !== noteSeq || tok !== token || noteData !== nd) return;   // another note, a re-render or signed out
     var s = res[0], p = res[1];
     if ((s.error && s.error.code === "UNAUTHENTICATED") || (p.error && p.error.code === "UNAUTHENTICATED")) { sessionEnded(); return; }
