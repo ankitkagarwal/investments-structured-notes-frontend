@@ -404,7 +404,7 @@ tr.removing .strike { color: var(--muted); text-decoration: line-through; }
 /* Add note (Notes page): step bar, form and step navigation */
 #isinForm { max-width: 600px; }
 input.upper { text-transform: uppercase; letter-spacing: 0.04em; }
-.steps { display: flex; gap: 2px; overflow-x: auto; margin: 16px 0 4px; border-bottom: 1px solid var(--line-soft); }
+.steps { display: flex; gap: 2px; overflow-x: auto; overflow-y: hidden; margin: 16px 0 4px; border-bottom: 1px solid var(--line-soft); }
 button.stepbtn {
   display: inline-flex;
   align-items: center;
