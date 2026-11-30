@@ -273,8 +273,6 @@
       bar.appendChild(b); out.appendChild(p);
       btns.push(b); panes.push(p);
     });
-    panes[1].tabIndex = 0; // the placeholder has nothing focusable; lets keyboard users reach its text
-    panes[1].appendChild(el("p", "muted", "The observations table comes in the next step."));
 
     function select(i, focus) {
       closeModifyPopups();
@@ -284,13 +282,256 @@
         b.tabIndex = on ? 0 : -1;
         panes[n].hidden = !on;
       });
+      if (NOTE_TABS[i][0] === "obs") loadObservations(panes[i]);   // loads once per note
       if (focus) btns[i].focus();
     }
     select(0, false);
     return { details: panes[0], obs: panes[1] };
   }
 
+  // ---- Observations tab (2026-11-30): note.schedule + payout.list {isin} ----
+  // One main row per observation date: worst-of, coupon (barrier and result), ER or final fixing, and the
+  // payouts dated on it. A coupon missed on an in-memory note keeps its own date and shows "Paid <date>"
+  // once a later date releases it (ledger rule 3); the releasing date shows "+x released from memory".
+  // "Show investments" opens one line per investment under a row; the "Show all investments" switch opens
+  // or closes every row. Filters (both optional): observation date, investor; amounts and totals follow
+  // them. Loaded the first time the tab opens for a note; filters and switch reset with each note.
+  // Investor login (later): the investor filter is hidden and the server sends only that investor's payouts.
+  var PAY_CLS = { "Paid": "ok", "In-Memory": "mem", "Lapsed": "lapsed", "Awaiting Amount": "wait" };
+  var EVT_SHORT = { "Coupon": "Coupon", "Early Redemption": "ER", "Redemption": "Redemption" };
 
+  function isoToDmy(s) { var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || "")); return m ? m[3] + "/" + m[2] + "/" + m[1] : val(s); }
+  function amt(n) { return Number(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function pct(n) {
+    return (n === null || n === undefined || n === "" || !isFinite(Number(n))) ? "\u2014" : (Math.round(Number(n) * 100) / 100) + "%";
+  }
+  function pill(text, cls) { return el("span", "pill " + cls, text); }
+  function processedResult(r) { return r.result && r.result.processingStatus === "Processed" ? r.result : null; }
+
+  async function loadObservations(pane) {
+    if (pane.obsState === "loading" || pane.obsState === "done") return;
+    pane.obsState = "loading";
+    var seq = noteSeq, tok = token, nd = noteData, isin = String((nd.header || {}).ISIN || "").toUpperCase();
+    clearEl(pane);
+    pane.appendChild(el("p", "muted obsnote", "Loading observations..."));
+    var res = await Promise.all([callApi("note.schedule", { isin: isin }, tok), callApi("payout.list", { isin: isin }, tok)]);
+    if (seq !== noteSeq || tok !== token || noteData !== nd) return;   // another note, a re-render or signed out
+    var s = res[0], p = res[1];
+    if ((s.error && s.error.code === "UNAUTHENTICATED") || (p.error && p.error.code === "UNAUTHENTICATED")) { sessionEnded(); return; }
+    if (!(s.ok && s.data && Array.isArray(s.data.rows)) || !(p.ok && p.data && Array.isArray(p.data.payouts))) {
+      pane.obsState = "failed";
+      clearEl(pane);
+      var m = el("p", "obsnote err", "Observations could not be loaded: " + errText((!s.ok ? s : p).error) + " ");
+      var again = el("button", "link", "Try again"); again.type = "button";
+      again.addEventListener("click", function () { loadObservations(pane); });
+      m.appendChild(again); pane.appendChild(m);
+      return;
+    }
+    pane.obsState = "done";
+    renderObs({ pane: pane, sched: s.data, payouts: p.data.payouts, date: "", inv: "", open: {} });
+  }
+
+  // Investors for the filter: those on the note's active investments plus any in the payouts.
+  function obsInvestorIds(o) {
+    var seen = {}, ids = [];
+    (noteData.investments || []).map(function (x) { return x["Investor ID"]; })
+      .concat(o.payouts.map(function (p) { return p.investorId; }))
+      .forEach(function (id) { if (id && !seen[id]) { seen[id] = true; ids.push(id); } });
+    return ids.sort(function (a, b) { return noteWho(a).localeCompare(noteWho(b)); });
+  }
+
+  function renderObs(o) {
+    var pane = o.pane;
+    clearEl(pane);
+    if (!o.sched.scheduleReady) {
+      pane.appendChild(el("p", "muted obsnote", "This note has no observation schedule yet. The daily run creates it, so check again after the next run."));
+      return;
+    }
+    var bar = el("div", "obsbar");
+    var dSel = el("select"), d0 = el("option", null, "All dates");
+    d0.value = ""; dSel.appendChild(d0);
+    o.sched.rows.forEach(function (r) {
+      var op = el("option", null, isoToDmy(r.actualDate) + (r.result ? "" : " (upcoming)"));
+      op.value = r.actualDate; dSel.appendChild(op);
+    });
+    addField(bar, "Observation date", dSel);
+    var iSel = el("select"), i0 = el("option", null, "All investors");
+    i0.value = ""; iSel.appendChild(i0);
+    obsInvestorIds(o).forEach(function (id) { var op = el("option", null, noteWho(id)); op.value = id; iSel.appendChild(op); });
+    addField(bar, "Investor", iSel);
+    var sw = el("label", "obsswitch"), box = el("input");
+    box.type = "checkbox";
+    sw.appendChild(box); sw.appendChild(document.createTextNode("Show all investments"));
+    bar.appendChild(sw);
+    pane.appendChild(bar);
+    o.sw = box;
+    o.host = el("div");
+    pane.appendChild(o.host);
+
+    dSel.addEventListener("change", function () { o.date = dSel.value; drawObs(o); });
+    iSel.addEventListener("change", function () { o.inv = iSel.value; drawObs(o); });
+    box.addEventListener("change", function () {
+      o.sched.rows.forEach(function (r) { o.open[r.actualDate] = box.checked; });
+      drawObs(o);
+    });
+    drawObs(o);
+  }
+
+  // Payout cell lines: one per event type and status (and paid date, when released later).
+  function payLines(ps) {
+    var groups = [], idx = {};
+    ps.forEach(function (p) {
+      var later = p.status === "Paid" && p.paidDate && p.paidDate !== p.observationDate ? p.paidDate : "";
+      var k = p.eventType + "|" + p.status + "|" + later;
+      if (!idx[k]) { idx[k] = { type: p.eventType, status: p.status, later: later, sum: 0, hasAmt: false }; groups.push(idx[k]); }
+      if (p.amount !== null && p.amount !== undefined && p.amount !== "") { idx[k].sum += Number(p.amount); idx[k].hasAmt = true; }
+    });
+    return groups.map(function (g) {
+      var d = el("div", "payline");
+      if (g.type !== "Coupon") d.appendChild(el("span", "muted2", (EVT_SHORT[g.type] || g.type) + " "));
+      d.appendChild(el("span", null, g.hasAmt ? amt(g.sum) : "\u2014"));
+      d.appendChild(pill(g.later ? "Paid " + isoToDmy(g.later) : g.status, PAY_CLS[g.status] || "lapsed"));
+      return d;
+    });
+  }
+  // Coupons from earlier dates that this date released (ledger rule 3).
+  function releasedOn(list, date) {
+    return list.filter(function (p) {
+      return p.eventType === "Coupon" && p.status === "Paid" && p.paidDate === date && p.observationDate !== date;
+    });
+  }
+  function releasedLine(rel) {
+    if (!rel.length) return null;
+    var sum = rel.reduce(function (a, p) { return a + (Number(p.amount) || 0); }, 0);
+    return el("div", "released", "+" + amt(sum) + " released from memory");
+  }
+
+  function drawObs(o, focusDate) {
+    var host = o.host, s = o.sched;
+    clearEl(host);
+    var rows = s.rows.filter(function (r) { return !o.date || r.actualDate === o.date; });
+    var byInv = o.payouts.filter(function (p) { return !o.inv || p.investorId === o.inv; });
+    var P = byInv.filter(function (p) { return !o.date || p.observationDate === o.date; });
+    var by = {};
+    P.forEach(function (p) { (by[p.observationDate] = by[p.observationDate] || []).push(p); });
+    function hasLines(r) { return (by[r.actualDate] || []).length > 0 || releasedOn(byInv, r.actualDate).length > 0; }
+    var openable = rows.filter(hasLines);
+    o.sw.checked = openable.length > 0 && openable.every(function (r) { return o.open[r.actualDate]; });
+
+    var rb = Number((noteData.header || {})["Redemption Barrier %"]);
+    var wrap = el("div", "tablewrap"), t = el("table", "obstable"), hr = el("tr"), tb = el("tbody");
+    t.setAttribute("aria-label", "Observations");
+    ["Date", "Worst-of", "Coupon", "ER / Final", "Payout (" + val(s.currency) + ")"].forEach(function (c, i) {
+      var th = el("th", i === 4 ? "r" : null, c); th.scope = "col"; hr.appendChild(th);
+    });
+    var thead = el("thead"); thead.appendChild(hr); t.appendChild(thead);
+
+    rows.forEach(function (r) {
+      var res = processedResult(r), ps = by[r.actualDate] || [], rel = releasedOn(byInv, r.actualDate);
+      var lines = ps.length > 0 || rel.length > 0, open = lines && !!o.open[r.actualDate];
+      var tr = el("tr", r.result ? null : "fut");
+
+      var td = el("td", null, isoToDmy(r.actualDate));
+      if (r.seq === s.nextSeq) td.appendChild(pill("Next", "next"));
+      tr.appendChild(td);
+
+      var tw = el("td");
+      if (res) tw.textContent = pct(res.worstOfPct) + " " + (res.worstOfTicker || "");
+      else if (r.result) tw.appendChild(pill("Price pending", "wait"));
+      else tw.appendChild(el("span", "muted2", "Upcoming"));
+      tr.appendChild(tw);
+
+      var tc = el("td");
+      tc.appendChild(el("span", "muted2", pct(r.couponBarrierPct)));
+      if (res) {
+        tc.appendChild(res.couponResult === "Paid"
+          ? pill("Paid" + (res.couponPeriodsPaid > 1 ? " \u00d7" + res.couponPeriodsPaid : ""), "ok")
+          : pill("Missed", "miss"));
+      }
+      tr.appendChild(tc);
+
+      var te = el("td");
+      if (r.isFinal) {
+        te.appendChild(el("span", "muted2", "Final " + pct(isFinite(rb) ? rb : null)));
+        if (res) te.appendChild(pill(res.finalResult, res.finalResult === "Pass" ? "ok" : "miss"));
+      } else if (r.isEr) {
+        te.appendChild(el("span", "muted2", pct(r.erBarrierPct)));
+        if (res) te.appendChild(res.erResult === "Triggered" ? pill("Triggered", "ok") : el("span", "muted2", " Not triggered"));
+      } else {
+        te.textContent = "\u2014";
+      }
+      tr.appendChild(te);
+
+      var tp = el("td", "r");
+      if (!lines) tp.textContent = "\u2014";
+      else {
+        payLines(ps).forEach(function (n) { tp.appendChild(n); });
+        var rl = releasedLine(rel); if (rl) tp.appendChild(rl);
+        var tg = el("button", "link rowtoggle", open ? "Hide investments" : "Show investments");
+        tg.type = "button";
+        tg.setAttribute("aria-expanded", open ? "true" : "false");
+        tg.setAttribute("data-date", r.actualDate);
+        tg.addEventListener("click", function () { o.open[r.actualDate] = !open; drawObs(o, r.actualDate); });
+        tp.appendChild(tg);
+      }
+      tr.appendChild(tp);
+      tb.appendChild(tr);
+
+      if (open) {
+        var inv = {}, order = [];
+        ps.concat(rel).forEach(function (p) {
+          if (!inv[p.investmentId]) { inv[p.investmentId] = { own: [], rel: [], investorId: p.investorId }; order.push(p.investmentId); }
+          inv[p.investmentId][p.observationDate === r.actualDate ? "own" : "rel"].push(p);
+        });
+        order.sort().forEach(function (id) {
+          var x = inv[id], sr = el("tr", "sub");
+          var c = el("td", null, id + " \u00b7 " + noteWho(x.investorId));
+          c.colSpan = 4; sr.appendChild(c);
+          var cp = el("td", "r");
+          payLines(x.own).forEach(function (n) { cp.appendChild(n); });
+          var rl2 = releasedLine(x.rel); if (rl2) cp.appendChild(rl2);
+          sr.appendChild(cp);
+          tb.appendChild(sr);
+        });
+      }
+    });
+    if (!rows.length) {
+      var tr0 = el("tr"), td0 = el("td", null, "None.");
+      td0.colSpan = 5; tr0.appendChild(td0); tb.appendChild(tr0);
+    }
+    t.appendChild(tb);
+
+    // Totals for the current filters, per currency; each payout is counted once.
+    var tot = {}, curs = [];
+    P.forEach(function (p) {
+      var c = p.currency || s.currency;
+      if (!tot[c]) { tot[c] = { cp: 0, cm: 0, cl: 0, pp: 0, aw: 0 }; curs.push(c); }
+      var x = tot[c], a = Number(p.amount) || 0;
+      if (p.status === "Awaiting Amount") x.aw++;
+      else if (p.eventType === "Coupon") {
+        if (p.status === "Paid") x.cp += a; else if (p.status === "In-Memory") x.cm += a; else if (p.status === "Lapsed") x.cl += a;
+      } else if (p.status === "Paid") x.pp += a;
+    });
+    var tf = el("tfoot"), ftr = el("tr"), ftd = el("td");
+    ftd.colSpan = 5;
+    if (!curs.length) ftd.textContent = "No payouts for this selection.";
+    curs.forEach(function (c) {
+      var x = tot[c], parts = ["Coupons paid " + amt(x.cp), "in memory " + amt(x.cm)];
+      if (x.cl) parts.push("lapsed " + amt(x.cl));
+      if (x.pp) parts.push("ER / redemption paid " + amt(x.pp));
+      if (x.aw) parts.push(x.aw + " redemption" + (x.aw === 1 ? "" : "s") + " awaiting amount");
+      ftd.appendChild(el("div", null, c + ": " + parts.join(" \u00b7 ")));
+    });
+    ftr.appendChild(ftd); tf.appendChild(ftr); t.appendChild(tf);
+
+    wrap.appendChild(t); host.appendChild(wrap);
+    if (focusDate) {
+      var fb = host.querySelector('button[data-date="' + focusDate + '"]');
+      if (fb) fb.focus();   // keyboard users keep their place after a row opens or closes
+    }
+  }
+
+  
   // ---- Modify investments on the Notes page (note.modify: addInvestments, removeInvestmentIds) ----
   // Rules agreed 2026-11-26: investor picked from the list; Amount > 0 with at most 2 decimals;
   // NAV% > 0 with at most 6 decimals (default 100); Face Value = Amount x 100 / NAV%, shown to 2
