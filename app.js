@@ -297,9 +297,11 @@
     else if (st.error) note.textContent = st.error;
     else if (!b) note.textContent = "Coupon and ER levels appear once the note has an observation schedule. Level = barrier % \u00d7 buy price.";
     else {
+      // A next date already past is waiting for the daily run (or an unresolved price): say so.
+      var when = function (r) { return isoToDmy(r.actualDate) + (!b.ended && r.actualDate < isoKey(new Date()) ? " (pending run)" : ""); };
       var at = b.ended ? "at last observation" : "at next observation";
-      var t = "Coupon barrier " + at + ", " + isoToDmy(b.cur.actualDate) + ".";
-      if (hasEr) t += b.er ? " ER barrier " + at.replace("observation", "ER date") + ", " + isoToDmy(b.er.actualDate) + "." : " No ER date " + (b.ended ? "was observed." : "left.");
+      var t = "Coupon barrier " + at + ", " + when(b.cur) + ".";
+      if (hasEr) t += b.er ? " ER barrier " + at.replace("observation", "ER date") + ", " + when(b.er) + "." : " No ER date " + (b.ended ? "was observed." : "left.");
       note.textContent = t + " Redemption barrier is fixed, checked on the Final Fixing Date. Level = barrier % \u00d7 buy price.";
     }
     box.appendChild(note);
