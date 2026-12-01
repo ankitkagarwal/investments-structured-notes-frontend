@@ -503,3 +503,19 @@ button.rowtoggle { display: block; margin-left: auto; padding: 2px 0 0; font-siz
 .tasknote.err { color: var(--err); }
 #taskResult th.num, #taskResult td.num { text-align: right; }
 #taskResult td.taskres .pill { margin: 0 6px 0 0; }
+/* Tasks page: amount entry (2026-12-01) */
+#taskResult td.act { width: 1%; }
+#taskResult tr.taskedit td { background: var(--page); white-space: normal; }
+.taskform { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
+.taskform .taskamt { width: 220px; max-width: 100%; }
+.taskform .taskamt label { margin-bottom: 6px; }
+.taskform .secondary { margin-top: 0; }
+.taskhint { margin: 8px 0 0; }
+.taskerr { margin: 6px 0 0; color: var(--err); }
+.taskerr:empty { display: none; }
+.taskflash { margin: 8px 0 0; padding: 10px 12px; border-radius: 6px; color: var(--muted); background: var(--page); font-size: 0.9375rem; }
+.taskflash.ok { color: var(--ok); }
+.taskflash.err { color: var(--err); background: var(--err-bg); }
+#taskResult td.wrap, #taskResult td.taskres { min-width: 120px; white-space: normal; }
+#taskResult th, #taskResult td { padding-left: 8px; padding-right: 8px; }
+#taskResult td.act .secondary.small { height: 32px; padding: 0 10px; font-size: 0.8125rem; white-space: nowrap; }
