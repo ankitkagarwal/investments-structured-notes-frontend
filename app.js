@@ -50,7 +50,7 @@
     $("title").hidden = !TITLES[name];
     $("title").textContent = TITLES[name] || "";
     $("card").classList.toggle("wide", name === "home");
-    if (name !== "home") { resetNotes(); resetInvestors(); }
+    if (name !== "home") { resetNotes(); resetInvestors(); resetTasks(); }
     setMsg("");
     if (name === "email") $("email").focus();
     if (name === "code") { clearCode(); boxes[0].focus(); }
@@ -66,10 +66,12 @@
     if (!PAGES[name]) name = "tasks";
     $("pageTitle").textContent = PAGES[name];
     var BODY = {
+      tasks: "Redemptions waiting for an amount: final fixings that failed the barrier. Oldest first.",
       notes: add ? ADD_BODY : NOTES_BODY,
       investors: "Type to filter by ID, name or email. Open an investor to edit, or add a new one."
     };
     $("pageBody").textContent = BODY[name] || "Coming soon.";
+    $("tasksPage").hidden = name !== "tasks";
     $("notesPage").hidden = name !== "notes";
     $("investorsPage").hidden = name !== "investors";
     if (name === "notes") {
@@ -91,7 +93,7 @@
     if (!b) return;
     var page = b.getAttribute("data-page");
     showPage(page);
-    if (page === "tasks") loadTaskBadge();
+    if (page === "tasks") loadTasks();
   });
 
   function setBadge(text, state, title) {
@@ -101,20 +103,175 @@
     b.title = title || "";
   }
 
-  async function loadTaskBadge() {
+  // ---- Tasks page (2026-11-30, sub-task 1: read-only list) ----
+  // One admin.tasks call feeds both the nav badge and the list (REDEMPTION_AMOUNT_NEEDED, oldest first,
+  // in the server's order). Details come from existing actions, loaded in parallel after the list:
+  // investor names (investor.list, shared with the Investors page), currency (payout.list of Awaiting
+  // Amount redemptions, falling back to the note's Currency), face value (note.get per ISIN) and the
+  // final fixing result (note.schedule per ISIN, the isFinal row). A failed lookup shows "—" in its
+  // column only. Reference value = face value x worst-of % at final fixing (the issuer's payout can differ).
+  var tasksState = null; // {tasks, other, details} from the last successful admin.tasks call
+  var TASK_TYPE = "REDEMPTION_AMOUNT_NEEDED";
+
+  function setTaskStatus(text) { var s = $("taskStatus"); s.textContent = text || ""; s.hidden = !text; }
+  function resetTasks() {
+    badgeSeq++; tasksState = null;
+    clearEl($("taskResult")); setTaskStatus("");
+    setBadge("...", "", "");
+  }
+
+  async function loadTasks() {
     var seq = ++badgeSeq, tok = token;
     var first = $("taskBadge").textContent === "...";
     if (first) setBadge("...", "", "Loading tasks");
     else $("taskBadge").title = "Refreshing";
+    setTaskStatus(tasksState ? "Refreshing..." : "Loading tasks...");
     var r = await callApi("admin.tasks", {}, tok);
     if (seq !== badgeSeq || tok !== token) return; // signed out or superseded meanwhile
-    if (r.ok && r.data && r.data.counts && typeof r.data.counts.total === "number") {
-      var n = r.data.counts.total;
-      setBadge(String(n), n > 0 ? "has-tasks" : "", n + (n === 1 ? " open task" : " open tasks"));
+    if (r.error && r.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
+    if (!(r.ok && r.data && r.data.counts && typeof r.data.counts.total === "number" && Array.isArray(r.data.tasks))) {
+      setBadge("?", "unknown", "Could not load tasks");
+      renderTaskError(errText(r.error));
       return;
     }
-    if (r.error && r.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
-    setBadge("?", "unknown", "Could not load tasks");
+    var n = r.data.counts.total;
+    setBadge(String(n), n > 0 ? "has-tasks" : "", n + (n === 1 ? " open task" : " open tasks"));
+    var tasks = r.data.tasks.filter(function (t) { return t && t.type === TASK_TYPE; });
+    tasksState = { tasks: tasks, other: Math.max(0, n - tasks.length), details: null };
+    renderTasks();
+    if (!tasks.length) return;
+    var details = await loadTaskDetails(tasks, tok);
+    if (seq !== badgeSeq || tok !== token) return;
+    if (details.unauth) { sessionEnded(); return; }
+    tasksState.details = details;
+    renderTasks();
+  }
+
+  async function loadTaskDetails(tasks, tok) {
+    var isins = [];
+    tasks.forEach(function (t) { var i = String(t.isin || "").toUpperCase(); if (i && isins.indexOf(i) < 0) isins.push(i); });
+    var calls = [ensureInvestors(), callApi("payout.list", { eventType: "Redemption", status: "Awaiting Amount" }, tok)];
+    isins.forEach(function (i) { calls.push(callApi("note.get", { isin: i }, tok), callApi("note.schedule", { isin: i }, tok)); });
+    var res = await Promise.all(calls);
+    var d = { investors: false, currency: {}, notes: {}, failed: [], unauth: false };
+    function ok(r) {
+      if (r && r.error && r.error.code === "UNAUTHENTICATED") d.unauth = true;
+      return !!(r && r.ok);
+    }
+    if (ok(res[0])) d.investors = true; else d.failed.push("investor names");
+    var p = res[1];
+    if (ok(p) && p.data && Array.isArray(p.data.payouts)) {
+      p.data.payouts.forEach(function (x) { if (x.currency) d.currency[x.investmentId + "|" + x.observationDate] = x.currency; });
+    } else d.failed.push("currencies");
+    isins.forEach(function (isin, k) {
+      var g = res[2 + 2 * k], s = res[3 + 2 * k], n = { face: null, currency: "", final: null };
+      if (ok(g) && g.data) {
+        n.face = {};
+        n.currency = String((g.data.header || {}).Currency || "");
+        (g.data.investments || []).forEach(function (x) { n.face[x.Investment_ID] = x["Face Value"]; });
+      } else d.failed.push("face values for " + isin);
+      if (ok(s) && s.data && Array.isArray(s.data.rows)) {
+        var fr = null;
+        s.data.rows.forEach(function (row) { if (row.isFinal) fr = row; });
+        var res2 = fr ? processedResult(fr) : null;
+        if (res2) n.final = { result: res2.finalResult, ticker: res2.worstOfTicker, pct: res2.worstOfPct };
+      } else d.failed.push("final fixing result for " + isin);
+      d.notes[isin] = n;
+    });
+    return d;
+  }
+
+  function taskInvestor(id, d) {
+    if (d && d.investors) {
+      for (var i = 0; i < allInvestors.length; i++) {
+        var p = allInvestors[i];
+        if (p.investorId === id) return (String(p.firstName || "") + " " + String(p.lastName || "")).trim() + " (" + id + ")";
+      }
+    }
+    return val(id);
+  }
+
+  // Everything one row needs, so the entry step can reuse it. null = not known (yet).
+  function taskInfo(t, d) {
+    var isin = String(t.isin || "").toUpperCase(), n = d && d.notes[isin];
+    var fv = n && n.face && n.face[t.investmentId];
+    fv = (fv === "" || fv == null || !isFinite(Number(fv))) ? null : Number(fv);
+    var cur = (d && d.currency[t.investmentId + "|" + t.observationDate]) || (n && n.currency) || "";
+    var fin = (n && n.final) || null;
+    var ref = (fv != null && fin && isFinite(Number(fin.pct))) ? Math.round(fv * Number(fin.pct)) / 100 : null;
+    return { isin: isin, face: fv, currency: cur, final: fin, ref: ref };
+  }
+
+  function renderTasks() {
+    var host = $("taskResult"), st = tasksState, d = st.details;
+    clearEl(host); setTaskStatus("");
+    if (!st.tasks.length) {
+      host.appendChild(el("p", "muted tasknote", st.other ? "No redemption amounts to enter." : "No open tasks."));
+    } else {
+      var loading = !d;
+      function cell(text, cls) { var td = el("td", cls || null, text); if (loading && text === "…") td.classList.add("muted2"); return td; }
+      var wrap = el("div", "tablewrap"), t = el("table"), hr = el("tr"), tb = el("tbody");
+      t.setAttribute("aria-label", "Redemption amounts needed");
+      [["Final fixing"], ["Note"], ["Investment"], ["Investor"], ["Face value", "num"], ["Final fixing result"], ["Reference value", "num"]]
+        .forEach(function (c) { var th = el("th", c[1] || null, c[0]); th.scope = "col"; hr.appendChild(th); });
+      var thead = el("thead"); thead.appendChild(hr); t.appendChild(thead);
+      st.tasks.forEach(function (task) {
+        var x = taskInfo(task, d), tr = el("tr"), DOTS = "…";
+        tr.appendChild(cell(isoToDmy(task.observationDate)));
+        var nc = el("td"), nb = el("button", "link rowlink", x.isin || "—");
+        nb.type = "button"; nb.title = "Open this note on the Notes page";
+        if (x.isin) nb.addEventListener("click", function () { openTaskNote(x.isin); }); else nb.disabled = true;
+        nc.appendChild(nb); tr.appendChild(nc);
+        tr.appendChild(cell(val(task.investmentId)));
+        tr.appendChild(cell(loading ? DOTS : taskInvestor(task.investorId, d)));
+        tr.appendChild(cell(loading ? DOTS : (x.face != null ? (x.currency ? x.currency + " " : "") + amt(x.face) : "—"), "num"));
+        var rc = el("td", "taskres");
+        if (loading) { rc.textContent = DOTS; rc.classList.add("muted2"); }
+        else if (!x.final) rc.textContent = "—";
+        else {
+          rc.appendChild(pill(val(x.final.result), x.final.result === "Pass" ? "ok" : "miss"));
+          rc.appendChild(document.createTextNode("worst-of " + val(x.final.ticker) + " " + pct(x.final.pct)));
+        }
+        tr.appendChild(rc);
+        tr.appendChild(cell(loading ? DOTS : (x.ref != null ? "≈ " + (x.currency ? x.currency + " " : "") + amt(x.ref) : "—"), "num"));
+        tb.appendChild(tr);
+      });
+      t.appendChild(tb); wrap.appendChild(t);
+      var b = block("Redemption amount needed (" + st.tasks.length + ")", wrap);
+      b.appendChild(el("p", "muted small tasknote", "Reference value = face value × worst-of % at final fixing, for checking only. The amount to enter is what the issuer actually paid."));
+      if (loading) b.appendChild(el("p", "muted small tasknote", "Loading details..."));
+      else if (d.failed.length) {
+        var m = el("p", "small tasknote err", "Could not load " + d.failed.join(", ") + ". ");
+        var again = el("button", "link", "Try again"); again.type = "button";
+        again.addEventListener("click", loadTasks);
+        m.appendChild(again); b.appendChild(m);
+      }
+      host.appendChild(b);
+    }
+    if (st.other) host.appendChild(el("p", "muted small tasknote", st.other + (st.other === 1 ? " other task is" : " other tasks are") + " of a type this page cannot show yet."));
+  }
+
+  function renderTaskError(msg) {
+    var host = $("taskResult");
+    clearEl(host); setTaskStatus("");
+    var m = el("p", "tasknote err", "Tasks could not be loaded: " + msg + " ");
+    var again = el("button", "link", "Try again"); again.type = "button";
+    again.addEventListener("click", loadTasks);
+    m.appendChild(again); host.appendChild(m);
+  }
+
+  // Opens a task's note on the Notes page, with the same guards as the Notes page itself.
+  function openTaskNote(isin) {
+    if (add) {
+      if (add.saving) return; // the new note may already be on its way to the server
+      if (addDirty() && !confirm("Discard the new note you started?")) return;
+      leaveAdd();
+    }
+    if (notesDirty() && !confirm("Discard your unsaved investment changes?")) return;
+    showPage("notes");
+    if (isinPicker) isinPicker.close();
+    $("isin").value = isin;
+    lookupIsin();
   }
 
   function sessionEnded() {
@@ -2685,6 +2842,11 @@
     ev.preventDefault();
     if (isinPicker) isinPicker.close();
     if (notesDirty() && !confirm("Discard your unsaved investment changes?")) return;
+    lookupIsin();
+  });
+
+  // Looks up the ISIN in the field (the caller has already asked about unsaved changes).
+  async function lookupIsin() {
     var isin = $("isin").value.trim().toUpperCase();
     $("isin").value = isin;
     if (!/^[A-Z0-9]{12}$/.test(isin)) { setMsg("Pick a note from the list, or enter a 12-character ISIN (letters and digits).", "err"); return; }
@@ -2697,14 +2859,14 @@
     if (r.error && r.error.code === "UNAUTHENTICATED") { sessionEnded(); return; }
     if (r.error && r.error.code === "NOT_FOUND") { setMsg("No note found for " + isin + ".", "err"); return; }
     setMsg(errText(r.error), "err");
-  });
+  }
 
   function showHome(me) {
     var until = me.expiresAt ? new Date(me.expiresAt).toLocaleString() : "";
     $("whoami").textContent = "Signed in as " + me.subject + " (" + me.role + ")" + (until ? ". Session ends " + until + "." : "");
     showView("home");
     showPage("tasks");
-    loadTaskBadge();
+    loadTasks();
   }
   function setMsg(text, cls) { var m = $("msg"); m.textContent = text || ""; m.className = cls || ""; }
   function busy(btn, on) { btn.disabled = on; }
