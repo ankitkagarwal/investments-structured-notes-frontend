@@ -93,7 +93,7 @@
     if (!b) return;
     var page = b.getAttribute("data-page");
     showPage(page);
-    if (page === "tasks") loadTasks();
+    if (page === "tasks") { taskFlash = null; loadTasks(); }
   });
 
   function setBadge(text, state, title) {
@@ -112,10 +112,16 @@
   // column only. Reference value = face value x worst-of % at final fixing (the issuer's payout can differ).
   var tasksState = null; // {tasks, other, details} from the last successful admin.tasks call
   var TASK_TYPE = "REDEMPTION_AMOUNT_NEEDED";
+  // Sub-task 2 (2026-12-01): entering the amount (payout.enterRedemption). One row's editor open at a
+  // time; taskEdit keeps it (key, typed text, error, saving) so a list refresh re-opens it with the text.
+  var taskEdit = null;  // {key, text, err, saving, focus}
+  var taskFlash = null; // {text, cls}: result line above the list, kept across the refresh after a save
+  function taskKey(t) { return t.investmentId + "|" + t.observationDate; }
+  function tasksDirty() { return !!taskEdit && (taskEdit.saving || String(taskEdit.text || "").trim() !== ""); }
 
   function setTaskStatus(text) { var s = $("taskStatus"); s.textContent = text || ""; s.hidden = !text; }
   function resetTasks() {
-    badgeSeq++; tasksState = null;
+    badgeSeq++; tasksState = null; taskEdit = null; taskFlash = null;
     clearEl($("taskResult")); setTaskStatus("");
     setBadge("...", "", "");
   }
@@ -205,6 +211,9 @@
   function renderTasks() {
     var host = $("taskResult"), st = tasksState, d = st.details;
     clearEl(host); setTaskStatus("");
+    if (taskEdit && !taskEdit.saving && !st.tasks.some(function (t) { return taskKey(t) === taskEdit.key; })) taskEdit = null;
+    if (taskFlash) host.appendChild(el("p", "taskflash " + (taskFlash.cls || ""), taskFlash.text));
+    var focusInput = null;
     if (!st.tasks.length) {
       host.appendChild(el("p", "muted tasknote", st.other ? "No redemption amounts to enter." : "No open tasks."));
     } else {
@@ -212,7 +221,7 @@
       function cell(text, cls) { var td = el("td", cls || null, text); if (loading && text === "…") td.classList.add("muted2"); return td; }
       var wrap = el("div", "tablewrap"), t = el("table"), hr = el("tr"), tb = el("tbody");
       t.setAttribute("aria-label", "Redemption amounts needed");
-      [["Final fixing"], ["Note"], ["Investment"], ["Investor"], ["Face value", "num"], ["Final fixing result"], ["Reference value", "num"]]
+      [["Final fixing"], ["Note"], ["Investment"], ["Investor"], ["Face value", "num"], ["Result"], ["Reference", "num"], ["Action", "act"]]
         .forEach(function (c) { var th = el("th", c[1] || null, c[0]); th.scope = "col"; hr.appendChild(th); });
       var thead = el("thead"); thead.appendChild(hr); t.appendChild(thead);
       st.tasks.forEach(function (task) {
@@ -223,7 +232,7 @@
         if (x.isin) nb.addEventListener("click", function () { openTaskNote(x.isin); }); else nb.disabled = true;
         nc.appendChild(nb); tr.appendChild(nc);
         tr.appendChild(cell(val(task.investmentId)));
-        tr.appendChild(cell(loading ? DOTS : taskInvestor(task.investorId, d)));
+        tr.appendChild(cell(loading ? DOTS : taskInvestor(task.investorId, d), "wrap"));
         tr.appendChild(cell(loading ? DOTS : (x.face != null ? (x.currency ? x.currency + " " : "") + amt(x.face) : "—"), "num"));
         var rc = el("td", "taskres");
         if (loading) { rc.textContent = DOTS; rc.classList.add("muted2"); }
@@ -233,12 +242,23 @@
           rc.appendChild(document.createTextNode("worst-of " + val(x.final.ticker) + " " + pct(x.final.pct)));
         }
         tr.appendChild(rc);
-        tr.appendChild(cell(loading ? DOTS : (x.ref != null ? "≈ " + (x.currency ? x.currency + " " : "") + amt(x.ref) : "—"), "num"));
+        tr.appendChild(cell(loading ? DOTS : (x.ref != null ? "\u2248 " + (x.currency ? x.currency + " " : "") + amt(x.ref) : "\u2014"), "num"));
+        var key = taskKey(task), open = !!taskEdit && taskEdit.key === key, ac = el("td", "act");
+        var eb = el("button", "secondary small", "Enter amount");
+        eb.type = "button"; eb.setAttribute("data-task", key);
+        eb.disabled = open || (!!taskEdit && taskEdit.saving);
+        eb.addEventListener("click", function () { openTaskEdit(key); });
+        ac.appendChild(eb); tr.appendChild(ac);
         tb.appendChild(tr);
+        if (open) {
+          var er = taskEditorRow(task, x, loading);
+          tb.appendChild(er.row);
+          if (taskEdit.focus) { taskEdit.focus = false; focusInput = er.input; }
+        }
       });
       t.appendChild(tb); wrap.appendChild(t);
       var b = block("Redemption amount needed (" + st.tasks.length + ")", wrap);
-      b.appendChild(el("p", "muted small tasknote", "Reference value = face value × worst-of % at final fixing, for checking only. The amount to enter is what the issuer actually paid."));
+      b.appendChild(el("p", "muted small tasknote", "Reference = face value × worst-of % at final fixing, for checking only. The amount to enter is what the issuer actually paid."));
       if (loading) b.appendChild(el("p", "muted small tasknote", "Loading details..."));
       else if (d.failed.length) {
         var m = el("p", "small tasknote err", "Could not load " + d.failed.join(", ") + ". ");
@@ -249,6 +269,106 @@
       host.appendChild(b);
     }
     if (st.other) host.appendChild(el("p", "muted small tasknote", st.other + (st.other === 1 ? " other task is" : " other tasks are") + " of a type this page cannot show yet."));
+    if (focusInput) { focusInput.focus(); var L = focusInput.value.length; focusInput.setSelectionRange(L, L); }
+  }
+
+  // The editor under a task row: amount (0 or more, at most 2 decimals; commas allowed and ignored),
+  // Save and Cancel. Enter saves, Escape cancels.
+  function taskEditorRow(task, x, loading) {
+    var e = taskEdit, row = el("tr", "taskedit"), td = el("td");
+    td.colSpan = 8;
+    var form = el("form", "taskform"); form.noValidate = true;
+    var f = el("div", "field taskamt"), lab = el("label", null, "Redemption amount" + (x.currency ? " (" + x.currency + ")" : ""));
+    var inp = el("input"); inp.id = "taskAmt"; inp.type = "text"; inp.inputMode = "decimal"; inp.autocomplete = "off";
+    inp.maxLength = 20; inp.value = e.text || ""; inp.disabled = !!e.saving;
+    lab.htmlFor = "taskAmt";
+    if (e.err) { inp.classList.add("invalid"); inp.setAttribute("aria-invalid", "true"); inp.setAttribute("aria-describedby", "taskAmtErr"); }
+    inp.addEventListener("input", function () { e.text = inp.value; });
+    inp.addEventListener("keydown", function (ev) { if (ev.key === "Escape") { ev.preventDefault(); cancelTaskEdit(); } });
+    f.appendChild(lab); f.appendChild(inp); form.appendChild(f);
+    var save = el("button", "primary inline", e.saving ? "Saving..." : "Save"); save.type = "submit"; save.disabled = !!e.saving;
+    var cancel = el("button", "secondary auto", "Cancel"); cancel.type = "button"; cancel.disabled = !!e.saving;
+    cancel.addEventListener("click", cancelTaskEdit);
+    form.appendChild(save); form.appendChild(cancel);
+    form.addEventListener("submit", function (ev) { ev.preventDefault(); saveTaskAmount(); });
+    td.appendChild(form);
+    var hint = "Saved as Paid on " + isoToDmy(task.observationDate) + ". Enter the amount the issuer actually paid.";
+    if (!loading && x.ref != null) hint += " Reference value \u2248 " + (x.currency ? x.currency + " " : "") + amt(x.ref) + ".";
+    td.appendChild(el("p", "small muted2 taskhint", hint));
+    var err = el("p", "small taskerr", e.err || ""); err.id = "taskAmtErr"; err.setAttribute("role", "alert");
+    td.appendChild(err);
+    row.appendChild(td);
+    return { row: row, input: inp };
+  }
+
+  function openTaskEdit(key) {
+    if (taskEdit && taskEdit.saving) return;
+    if (taskEdit && taskEdit.key !== key && tasksDirty() && !confirm("Discard the amount you typed for the other task?")) return;
+    taskEdit = { key: key, text: "", err: "", saving: false, focus: true };
+    taskFlash = null;
+    renderTasks();
+  }
+  function cancelTaskEdit() {
+    if (!taskEdit || taskEdit.saving) return;
+    if (tasksDirty() && !confirm("Discard the amount you typed?")) return;
+    var key = taskEdit.key;
+    taskEdit = null;
+    renderTasks();
+    var b = document.querySelector('#taskResult button[data-task="' + key + '"]');
+    if (b) b.focus();
+  }
+
+  function parseTaskAmount(text) {
+    var v = String(text || "").trim().replace(/,/g, "");
+    if (!v) return { err: "Enter the amount." };
+    if (!/^\d+(\.\d{1,2})?$/.test(v)) return { err: "Enter a number of 0 or more with at most 2 decimals, for example 6240.50." };
+    var n = Number(v);
+    if (!isFinite(n) || n > 1e12) return { err: "That amount is too large." };
+    return { n: n };
+  }
+
+  async function saveTaskAmount() {
+    var e = taskEdit;
+    if (!e || e.saving || !tasksState) return;
+    var task = null;
+    tasksState.tasks.forEach(function (t) { if (taskKey(t) === e.key) task = t; });
+    if (!task) { taskEdit = null; renderTasks(); return; }
+    var x = taskInfo(task, tasksState.details), cur = x.currency ? x.currency + " " : "";
+    var p = parseTaskAmount(e.text);
+    if (p.err) { e.err = p.err; e.focus = true; renderTasks(); return; }
+    var who = taskInvestor(task.investorId, tasksState.details), date = isoToDmy(task.observationDate);
+    var warn = [];
+    if (p.n === 0) warn.push("The amount is 0: this records that nothing was paid.");
+    if (x.face != null && p.n > x.face) warn.push("The amount is more than the face value (" + cur + amt(x.face) + ").");
+    var q = (warn.length ? warn.join("\n") + "\n\n" : "") + "Save " + cur + amt(p.n) + " as the redemption amount for " +
+      task.investmentId + ", " + who + "? It will be marked Paid on " + date + ".";
+    if (!confirm(q)) { e.focus = true; renderTasks(); return; }
+    e.saving = true; e.err = "";
+    renderTasks();
+    var tok = token;
+    var r = await callApi("payout.enterRedemption", { investmentId: task.investmentId, observationDate: task.observationDate, amount: p.n }, tok);
+    if (tok !== token) return; // signed out meanwhile
+    e.saving = false;
+    var code = r.error && r.error.code;
+    if (r.ok) {
+      taskEdit = null;
+      taskFlash = { text: "Saved " + cur + amt(p.n) + " for " + task.investmentId + ", " + who + ". It is now Paid.", cls: "ok" };
+      loadTasks(); return;
+    }
+    if (code === "UNAUTHENTICATED") { sessionEnded(); return; }
+    if (code === "CONFLICT" || code === "NOT_FOUND") {
+      taskEdit = null;
+      taskFlash = { text: "Not saved: " + errText(r.error) + " The list has been refreshed.", cls: "err" };
+      loadTasks(); return;
+    }
+    if (code === "NETWORK_ERROR") {
+      // The save may have reached the server. Keep the editor; the refresh drops it if the task is gone.
+      taskFlash = { text: "No answer from the server, so the amount may or may not have been saved. The list has been refreshed: if the task is no longer listed, it was saved.", cls: "err" };
+      e.focus = true; loadTasks(); return;
+    }
+    e.err = code === "BUSY" ? "The server is busy (the daily run may be in progress). Try again in a few seconds." : errText(r.error);
+    e.focus = true;
+    renderTasks();
   }
 
   function renderTaskError(msg) {
@@ -2965,6 +3085,7 @@
   $("logoutBtn").addEventListener("click", async function () {
     if (notesDirty() && !confirm("Discard your unsaved investment changes and sign out?")) return;
     if (addDirty() && !confirm("Discard the new note you started and sign out?")) return;
+    if (tasksDirty() && !confirm("Discard the redemption amount you typed and sign out?")) return;
     var btn = $("logoutBtn");
     busy(btn, true);
     if (token) await callApi("auth.logout", {}, token);
