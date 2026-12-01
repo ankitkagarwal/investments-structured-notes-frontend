@@ -495,3 +495,11 @@ label.obsswitch input { width: 18px; height: 18px; margin: 0; accent-color: var(
 .pill.lapsed { color: var(--muted); background: var(--line-soft); }
 .pill.next { color: var(--cream); background: var(--ink); }
 button.rowtoggle { display: block; margin-left: auto; padding: 2px 0 0; font-size: 0.8125rem; }
+
+/* Tasks page (2026-11-30) */
+#taskStatus { margin: 0 0 8px; }
+#taskResult > .block:first-child { margin-top: 8px; }
+.tasknote { margin: 10px 0 0; }
+.tasknote.err { color: var(--err); }
+#taskResult th.num, #taskResult td.num { text-align: right; }
+#taskResult td.taskres .pill { margin: 0 6px 0 0; }
